@@ -56,6 +56,7 @@ pub struct FleetStateOverview {
     pub analytics: FleetAnalytics,
     pub notification_settings: NotificationSettings,
     pub mcp_server_url: String,
+    pub mcp_server_running: bool,
     pub mcp_remote_url: Option<String>,
     pub mcp_server_token: String,
 }
@@ -158,6 +159,7 @@ impl FleetRuntime {
             analytics,
             notification_settings,
             mcp_server_url: self.mcp_url.read().await.clone(),
+            mcp_server_running: self.mcp_server.read().await.is_some(),
             mcp_remote_url: self
                 .db
                 .read_setting(FLEET_MCP_REMOTE_URL_KEY)?
@@ -171,6 +173,26 @@ impl FleetRuntime {
         self.db
             .write_setting(FLEET_MCP_REMOTE_URL_KEY, url.as_deref().unwrap_or_default())?;
         Ok(url)
+    }
+
+    // Never forward an existing credential to an edited endpoint.
+    fn saved_node(&self, id: &str, endpoint: &str) -> Result<FleetNode, String> {
+        self.db
+            .list_nodes()?
+            .into_iter()
+            .find(|node| node.id == id && node.endpoint == endpoint.trim())
+            .ok_or_else(|| "请为新的 MCP 地址输入 Access Token".into())
+    }
+
+    pub async fn probe_saved_node(
+        &self,
+        id: &str,
+        endpoint: &str,
+        allow_insecure_tls: bool,
+    ) -> Result<NodeProbeResult, String> {
+        let mut node = self.saved_node(id, endpoint)?;
+        node.allow_insecure_tls = allow_insecure_tls;
+        Ok(self.client_for_node(&node).await?.probe().await)
     }
 
     pub async fn probe_node(
@@ -245,7 +267,7 @@ impl FleetRuntime {
                 )
                 .await
                 {
-                    Ok(()) => delivered.push(format!("Webhook ({url})")),
+                    Ok(()) => delivered.push("Webhook".to_owned()),
                     Err(err) => errors.push(format!("Webhook 失败: {err}")),
                 }
             }
@@ -315,6 +337,7 @@ impl FleetRuntime {
             TermexoMcpClient::new_with_options(&node.endpoint, token, node.allow_insecure_tls)
                 .map_err(|error| error.to_string())?
         } else {
+            self.saved_node(&node.id, &node.endpoint)?;
             self.client_for_node(&node).await?
         };
         let workspaces = client
@@ -335,10 +358,12 @@ impl FleetRuntime {
         }) {
             return Err("Stop the active tasks on this node before removing it".into());
         }
+        self.db.delete_node(node_id)?;
         let _ = delete_secret(&node_token_key(node_id));
         self.token_cache.write().await.remove(node_id);
         self.snapshots.write().await.remove(node_id);
-        self.db.delete_node(node_id)
+        self.attention.write().await.retain(|item| item.node_id != node_id);
+        Ok(())
     }
 
     pub async fn sync_node(&self, node_id: &str) -> Result<FleetNode, String> {
@@ -433,6 +458,9 @@ impl FleetRuntime {
             .find(|item| item.id == slot.id)
         {
             slot.active_count = current.active_count;
+            // Tier edits can arrive after a provider failure in the background sync.
+            slot.health = current.health;
+            slot.cooldown_until_ms = current.cooldown_until_ms;
         }
         self.db.save_slot(&slot)?;
         Ok(slot)
@@ -1467,12 +1495,16 @@ impl FleetRuntime {
                 _ => continue,
             };
             attention.push(AttentionItem {
-                id: format!("att-term-{}", terminal.id),
+                id: format!("att-term-{}:{}", node.id, terminal.id),
                 node_id: node.id.clone(),
                 node_name: node.name.clone(),
                 workspace_id: Some(terminal.workspace_id.clone()),
                 terminal_id: Some(terminal.id.clone()),
-                mission_task_id: None,
+                mission_task_id: tasks.iter().find(|task| {
+                    task.status.is_active()
+                        && task.assigned_node_id.as_deref() == Some(&node.id)
+                        && task.termexo_terminal_id.as_deref() == Some(&terminal.id)
+                }).map(|task| task.id.clone()),
                 title: terminal.name.clone(),
                 detail: format!("{} ({})", terminal.agent_type, terminal.model),
                 kind,
@@ -1711,16 +1743,19 @@ impl FleetRuntime {
 
         let newly_raised: Vec<AttentionItem> = {
             let mut current = self.attention.write().await;
-            let previous: HashSet<_> = current
+            let previous: HashMap<_, _> = current
                 .iter()
                 .filter(|item| item.node_id == node.id)
-                .map(|item| item.id.clone())
+                .map(|item| (&item.id, item))
                 .collect();
-            let raised = attention
-                .iter()
-                .filter(|item| !previous.contains(&item.id))
-                .cloned()
-                .collect();
+            let mut raised = Vec::new();
+            for item in &mut attention {
+                if let Some(old) = previous.get(&item.id).filter(|old| old.kind == item.kind) {
+                    item.detected_at_ms = old.detected_at_ms;
+                } else {
+                    raised.push(item.clone());
+                }
+            }
             current.retain(|item| item.node_id != node.id);
             current.extend(attention);
             raised
@@ -2591,7 +2626,7 @@ async fn send_webhook_json(url: &str, event: &str, title: &str, body: &str) -> R
         .json(&payload)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "无法连接到 Webhook，请检查地址与网络".to_owned())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -3167,6 +3202,7 @@ mod tests {
 
         let summary = runtime.send_test_notification().await.unwrap();
         assert!(summary.contains("Webhook"));
+        assert!(!summary.contains("http"));
         let payloads = received.lock().unwrap();
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0]["source"], "Termexo Fleet");

@@ -53,7 +53,10 @@ async fn mcp(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Val
         "settings_get" => json!({"mcpProfiles":[{"id":"mcp-fleet","name":"Termexo Fleet"}]}),
         "terminal_list" => {
             json!([{"id":"term","workspaceId":mock.workspace,"name":"audit terminal",
-            "agentType":"codex","status": match status { "completed" => "COMPLETED", "stop-ok" => "STOPPED", _ => "IDLE" },
+            "agentType":"codex","status": match status {
+                "completed" => "COMPLETED", "stop-ok" => "STOPPED",
+                "input" => "WAITING_INPUT", "approval" => "WAITING_APPROVAL", _ => "IDLE"
+            },
             "model":"gpt-5.4","live":true}])
         }
         "terminal_write" => {
@@ -223,6 +226,37 @@ fn mission(runtime: &FleetRuntime, id: &str) -> Mission {
         .into_iter()
         .find(|m| m.id == id)
         .unwrap()
+}
+
+#[tokio::test]
+async fn inbox_distinguishes_nodes_and_preserves_wait_start_until_kind_changes() {
+    let runtime = runtime();
+    let first = add_node(&runtime, "primary", "local-ws").await;
+    let second = add_node(&runtime, "remote", "remote-ws").await;
+    *first.state.lock().unwrap() = "input";
+    *second.state.lock().unwrap() = "input";
+    runtime.sync_all_nodes().await.unwrap();
+    let items = runtime.overview().await.unwrap().attention;
+    assert_eq!(items.len(), 2);
+    assert_ne!(items[0].id, items[1].id);
+    for item in runtime.attention.write().await.iter_mut() {
+        item.detected_at_ms = 42;
+    }
+    *first.state.lock().unwrap() = "approval";
+    runtime.sync_all_nodes().await.unwrap();
+    for item in runtime.overview().await.unwrap().attention {
+        assert_eq!(item.detected_at_ms == 42, item.node_id == "remote");
+    }
+}
+
+#[tokio::test]
+async fn probe_reuses_saved_token_only_for_original_endpoint() {
+    let runtime = runtime();
+    add_node(&runtime, "primary", "local-ws").await;
+    let node = runtime.db.list_nodes().unwrap().pop().unwrap();
+    let probe = runtime.probe_saved_node(&node.id, &node.endpoint, false).await.unwrap();
+    assert!(probe.reachable);
+    assert!(runtime.probe_saved_node(&node.id, "http://localhost:7421", false).await.is_err());
 }
 
 #[tokio::test]

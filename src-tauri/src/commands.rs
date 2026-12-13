@@ -27,8 +27,12 @@ pub async fn probe_fleet_node(
     endpoint: String,
     token: String,
     allow_insecure_tls: bool,
+    node_id: Option<String>,
     runtime: State<'_, Arc<FleetRuntime>>,
 ) -> Result<NodeProbeResult, String> {
+    if let Some(id) = node_id.filter(|_| token.trim().is_empty()) {
+        return runtime.probe_saved_node(&id, &endpoint, allow_insecure_tls).await;
+    }
     Ok(runtime.probe_node(&endpoint, &token, allow_insecure_tls).await)
 }
 

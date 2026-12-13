@@ -2,6 +2,7 @@ import { Injectable, computed, signal } from '@angular/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
+import { estimateTier, rankSlots } from './route-preview';
 import type {
   AccountModelSlot,
   CreateMissionInput,
@@ -488,15 +489,37 @@ const PREVIEW_OVERVIEW: FleetStateOverview = {
     notifyOnApproval: true,
     notifyOnSlotUnhealthy: true,
   },
+  mcpServerRunning: true,
   mcpServerUrl: 'http://127.0.0.1:7425/mcp',
   mcpRemoteUrl: null,
   mcpServerToken: 'tf_preview_token',
 };
 
+function initialOverview(desktop: boolean): FleetStateOverview {
+  if (!desktop) return structuredClone(PREVIEW_OVERVIEW);
+  return {
+    nodes: [], snapshots: {}, slots: [], missions: [], tasks: [], attention: [], executionRecords: [],
+    notificationSettings: { ...PREVIEW_OVERVIEW.notificationSettings },
+    analytics: {
+      totalRuns: 0, completedRuns: 0, failedRuns: 0, successRatePercent: 0, avgDurationMs: 0,
+      escalatedRuns: 0, totalCostUnits: 0, baselineL3CostUnits: 0, estimatedSavingsPercent: 0,
+      byTier: [], byModel: [], byNode: [],
+    },
+    mcpServerRunning: false, mcpServerUrl: '', mcpRemoteUrl: null, mcpServerToken: '',
+  };
+}
+
+export function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 @Injectable({ providedIn: 'root' })
 export class FleetBackendService {
   readonly desktop = isTauriRuntime();
-  readonly overview = signal<FleetStateOverview>(structuredClone(PREVIEW_OVERVIEW));
+  readonly overview = signal(initialOverview(this.desktop));
+  readonly ready = signal(!this.desktop);
+  readonly syncError = signal<string | null>(null);
+  private refreshSequence = 0;
   readonly busy = signal(false);
   readonly error = signal<string | null>(null);
 
@@ -511,38 +534,63 @@ export class FleetBackendService {
   readonly notificationSettings = computed(() => this.overview().notificationSettings);
 
   private unlisten?: UnlistenFn;
+  private disposed = false;
 
   async initialize(): Promise<void> {
-    if (!this.desktop) {
-      return;
-    }
+    if (!this.desktop) return;
+    this.disposed = false;
     await this.refresh();
-    if (!this.unlisten) {
-      this.unlisten = await listen('fleet-state-changed', () => {
-        void this.refresh();
-      });
+    if (!this.disposed && !this.unlisten) {
+      try {
+        const unlisten = await listen('fleet-state-changed', () => void this.refresh());
+        if (this.disposed) unlisten();
+        else this.unlisten = unlisten;
+      } catch (err) {
+        this.error.set('无法监听舰队变化，请手动同步。' + errorText(err));
+      }
     }
   }
 
   destroy(): void {
+    this.disposed = true;
+    this.refreshSequence++;
     this.unlisten?.();
     this.unlisten = undefined;
   }
 
   async refresh(): Promise<void> {
     if (!this.desktop) return;
+    const sequence = ++this.refreshSequence;
     try {
       const state = await invoke<FleetStateOverview>('get_fleet_overview');
+      if (sequence !== this.refreshSequence) return;
       this.overview.set(state);
-      this.error.set(null);
+      this.syncError.set(null);
+      this.ready.set(true);
     } catch (err) {
-      this.error.set(err instanceof Error ? err.message : String(err));
+      if (sequence === this.refreshSequence) this.syncError.set(errorText(err));
+    }
+  }
+
+  async syncAll(): Promise<void> {
+    this.busy.set(true);
+    try {
+      if (this.desktop) {
+        await invoke('sync_all_fleet_nodes');
+        await this.refresh();
+        if (this.syncError()) throw new Error(this.syncError()!);
+      } else {
+        this.overview.update(state => ({
+          ...state, nodes: state.nodes.map(node => ({ ...node, lastHeartbeatMs: Date.now() })),
+        }));
+      }
+    } finally {
+      this.busy.set(false);
     }
   }
 
   async upsertNode(input: UpsertNodeInput): Promise<FleetNode> {
     this.busy.set(true);
-    this.error.set(null);
     try {
       if (!this.desktop) {
         const node: FleetNode = {
@@ -559,17 +607,22 @@ export class FleetBackendService {
         };
         this.overview.update((state) => ({
           ...state,
-          nodes: [...state.nodes.filter((n) => n.id !== node.id), node],
+          nodes: state.nodes.some(n => n.id === node.id)
+            ? state.nodes.map(n => n.id === node.id ? node : n) : [...state.nodes, node],
+          snapshots: {
+            ...state.snapshots,
+            [node.id]: state.snapshots[node.id] ?? {
+              nodeId: node.id, syncedAtMs: Date.now(), terminals: [],
+              workspaces: [{ id: 'preview-' + node.id, name: 'Termexo', projectPath: '', terminalIds: [] }],
+              settings: { modelProfiles: [], accountProfiles: [], mcpProfiles: [] },
+            },
+          },
         }));
         return node;
       }
       const saved = await invoke<FleetNode>('upsert_fleet_node', { input });
       await this.refresh();
       return saved;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.error.set(msg);
-      throw new Error(msg);
     } finally {
       this.busy.set(false);
     }
@@ -580,23 +633,35 @@ export class FleetBackendService {
       this.overview.update((state) => ({
         ...state,
         nodes: state.nodes.filter((n) => n.id !== nodeId),
+        snapshots: Object.fromEntries(Object.entries(state.snapshots).filter(([id]) => id !== nodeId)),
+        attention: state.attention.filter(item => item.nodeId !== nodeId),
         slots: state.slots.filter((s) => s.nodeId !== nodeId),
       }));
       return;
     }
-    await invoke('remove_fleet_node', { nodeId });
-    await this.refresh();
+    this.busy.set(true);
+    try {
+      await invoke('remove_fleet_node', { nodeId });
+      await this.refresh();
+    } finally {
+      this.busy.set(false);
+    }
   }
 
   async syncNode(nodeId: string): Promise<void> {
     this.busy.set(true);
     try {
       if (this.desktop) {
-        await invoke('sync_fleet_node', { nodeId });
-        await this.refresh();
+        try {
+          await invoke('sync_fleet_node', { nodeId });
+        } finally {
+          await this.refresh();
+        }
+      } else {
+        this.overview.update(state => ({
+          ...state, nodes: state.nodes.map(n => n.id === nodeId ? { ...n, lastHeartbeatMs: Date.now() } : n),
+        }));
       }
-    } catch (err) {
-      this.error.set(err instanceof Error ? err.message : String(err));
     } finally {
       this.busy.set(false);
     }
@@ -638,7 +703,6 @@ export class FleetBackendService {
 
   async createMission(input: CreateMissionInput): Promise<[Mission, MissionTask]> {
     this.busy.set(true);
-    this.error.set(null);
     try {
       if (!this.desktop) {
         const now = Date.now();
@@ -659,7 +723,12 @@ export class FleetBackendService {
           createdAtMs: now,
           updatedAtMs: now,
         };
-        const slot = this.slots()[0];
+        const firstTier = input.workflowTemplate === 'planner_dag' ? 'L3'
+          : input.difficulty ?? estimateTier(input.title, input.goalPrompt);
+        const slot = rankSlots(this.overview(), firstTier, input.routingMode, input)[0];
+        if (input.autoDispatch && !slot) {
+          throw new Error('没有匹配的模拟槽位，请检查执行轨道、账号和节点标签');
+        }
         const mkTask = (
           suffix: string,
           title: string,
@@ -684,10 +753,10 @@ export class FleetBackendService {
           autoDifficulty: input.difficulty === null,
           preferredAgent: input.preferredAgent,
           excludeModelFamily: role === 'reviewer' ? 'anthropic' : null,
-          assignedNodeId: running ? input.nodeId : null,
+          assignedNodeId: running ? slot?.nodeId ?? input.nodeId : null,
           assignedSlotId: running ? (slot?.id ?? null) : null,
-          assignedAgentType: running ? (slot?.agentType ?? 'claude') : null,
-          assignedModelName: running ? (slot?.modelName ?? 'claude-opus-4-6') : null,
+          assignedAgentType: running ? slot.agentType : null,
+          assignedModelName: running ? slot.modelName : null,
           assignedAccountProfileId: running ? (slot?.accountProfileId ?? null) : null,
           routingReason: running ? `tier=${difficulty} · mode=${input.routingMode}` : null,
           termexoTaskId: null,
@@ -711,7 +780,7 @@ export class FleetBackendService {
             '1',
             `[1/3 实现] ${input.title}`,
             'worker',
-            input.difficulty ?? 'L2',
+            firstTier,
             [],
             input.autoDispatch,
           );
@@ -731,7 +800,7 @@ export class FleetBackendService {
           ];
         } else {
           createdTasks = [
-            mkTask('root', input.title, 'worker', input.difficulty ?? 'L2', [], input.autoDispatch),
+            mkTask('root', input.title, 'worker', firstTier, [], input.autoDispatch),
           ];
         }
 
@@ -742,90 +811,79 @@ export class FleetBackendService {
         }));
         return [mission, createdTasks[0]];
       }
-      const created = await invoke<[Mission, MissionTask]>('create_mission', { input });
+      // Keep the persisted ID even if starting the remote worker fails. A retry must
+      // operate on this task, never create a second mission for the same submission.
+      const [mission, first] = await invoke<[Mission, MissionTask]>('create_mission', {
+        input: { ...input, autoDispatch: false },
+      });
+      let task = first;
+      if (input.autoDispatch) {
+        try {
+          task = await invoke<MissionTask>('dispatch_mission_task', { taskId: first.id });
+        } catch (err) {
+          task = { ...first, lastError: errorText(err) };
+        }
+      }
       await this.refresh();
-      return created;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.error.set(msg);
-      throw new Error(msg);
+      return [this.missions().find(m => m.id === mission.id) ?? mission, task];
     } finally {
       this.busy.set(false);
     }
   }
 
-  async dispatchTask(taskId: string): Promise<void> {
+  private async taskAction(
+    command: string, taskId: string, preview: (task: MissionTask) => MissionTask,
+  ): Promise<void> {
     this.busy.set(true);
     try {
       if (this.desktop) {
-        await invoke('dispatch_mission_task', { taskId });
-        await this.refresh();
-      }
-    } catch (err) {
-      this.error.set(err instanceof Error ? err.message : String(err));
-    } finally {
-      this.busy.set(false);
-    }
-  }
-
-  async retryTaskWithEscalation(taskId: string): Promise<void> {
-    this.busy.set(true);
-    try {
-      if (!this.desktop) {
-        this.overview.update((state) => ({
+        await invoke(command, { taskId });
+      } else {
+        const target = this.tasks().find(t => t.id === taskId);
+        if (!target) throw new Error('任务已不存在');
+        const updated = preview(target);
+        this.overview.update(state => ({
           ...state,
-          tasks: state.tasks.map((t) => {
-            if (t.id !== taskId) return t;
-            const nextTier: DifficultyTier =
-              t.difficulty === 'L1' ? 'L2' : t.difficulty === 'L2' ? 'L3' : t.difficulty;
-            return {
-              ...t,
-              difficulty: nextTier,
-              retryCount: t.retryCount + 1,
-              status: 'running',
-              lastError: null,
-            };
-          }),
+          missions: state.missions.map(m => m.id === target.missionId ? {
+            ...m, status: updated.status === 'cancelled' ? 'cancelled' : 'running',
+          } : m),
+          tasks: state.tasks.map(t => t.id === taskId ? updated : t),
         }));
-        return;
       }
-      await invoke('retry_task_with_escalation', { taskId });
-      await this.refresh();
-    } catch (err) {
-      this.error.set(err instanceof Error ? err.message : String(err));
     } finally {
+      await this.refresh();
       this.busy.set(false);
     }
   }
 
-  async cancelTask(taskId: string): Promise<void> {
-    this.busy.set(true);
-    try {
-      if (!this.desktop) {
-        this.overview.update((state) => ({
-          ...state,
-          tasks: state.tasks.map((t) => (t.id === taskId ? { ...t, status: 'cancelled' } : t)),
-        }));
-        return;
-      }
-      await invoke('cancel_mission_task', { taskId });
-      await this.refresh();
-    } catch (err) {
-      this.error.set(err instanceof Error ? err.message : String(err));
-    } finally {
-      this.busy.set(false);
-    }
+  dispatchTask(taskId: string): Promise<void> {
+    return this.taskAction('dispatch_mission_task', taskId, t => ({ ...t, status: 'running', lastError: null }));
   }
 
-  async advanceMissionDag(missionId: string): Promise<void> {
-    if (!this.desktop) return;
+  retryTaskWithEscalation(taskId: string): Promise<void> {
+    return this.taskAction('retry_task_with_escalation', taskId, t => ({
+      ...t, difficulty: t.difficulty === 'L1' ? 'L2' : t.difficulty === 'L2' ? 'L3' : t.difficulty,
+      retryCount: t.retryCount + 1, status: 'running', lastError: null,
+    }));
+  }
+
+  cancelTask(taskId: string): Promise<void> {
+    return this.taskAction('cancel_mission_task', taskId, t => ({ ...t, status: 'cancelled' }));
+  }
+
+  async advanceMissionDag(missionId: string): Promise<string[]> {
+    if (!this.desktop) {
+      const tasks = this.tasks().filter(t => t.missionId === missionId);
+      const ready = tasks.filter(t => t.status === 'pending'
+        && t.dependsOn.every(id => tasks.some(d => d.id === id && d.status === 'completed')));
+      for (const task of ready) await this.dispatchTask(task.id);
+      return ready.map(task => task.id);
+    }
     this.busy.set(true);
     try {
-      await invoke('advance_mission_dag', { missionId });
-      await this.refresh();
-    } catch (err) {
-      this.error.set(err instanceof Error ? err.message : String(err));
+      return await invoke<string[]>('advance_mission_dag', { missionId });
     } finally {
+      await this.refresh();
       this.busy.set(false);
     }
   }
@@ -847,6 +905,7 @@ export class FleetBackendService {
     endpoint: string,
     token: string,
     allowInsecureTls: boolean,
+    nodeId?: string,
   ): Promise<NodeProbeResult> {
     if (!this.desktop) {
       return {
@@ -863,6 +922,7 @@ export class FleetBackendService {
       endpoint,
       token,
       allowInsecureTls,
+      nodeId,
     });
   }
 
@@ -922,7 +982,7 @@ export class FleetBackendService {
     return saved;
   }
 
-  buildTermexoMcpProfileSnippet(remote = false): string {
+  buildTermexoMcpProfileSnippet(remote = false, maskToken = false): string {
     const state = this.overview();
     return JSON.stringify(
       {
@@ -931,7 +991,7 @@ export class FleetBackendService {
             type: 'http',
             url: remote ? state.mcpRemoteUrl : state.mcpServerUrl,
             headers: {
-              Authorization: `Bearer ${state.mcpServerToken}`,
+              Authorization: `Bearer ${maskToken ? '••••••••' : state.mcpServerToken}`,
             },
           },
         },

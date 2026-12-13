@@ -446,6 +446,7 @@
 
 /* ==================== WORKSPACE & UNIFIED COMMAND HEADER ==================== */
 .fleet-workspace {
+  container: workspace / inline-size;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -635,6 +636,7 @@
 }
 
 .main-container {
+  container: canvas / inline-size;
   max-width: 1380px;
   margin: 0 auto;
 }
@@ -768,6 +770,8 @@
 }
 
 .composer-collapsed-bar {
+  width: 100%;
+  text-align: left;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -972,6 +976,7 @@
 }
 
 .prompt-title-input {
+  min-width: 0;
   flex: 1;
   border: none;
   background: transparent;
@@ -1012,7 +1017,7 @@
   border: none;
   background: transparent;
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 14px;
   line-height: 1.55;
   resize: vertical;
   outline: none;
@@ -1179,6 +1184,7 @@
 }
 
 .composer-actions {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1420,6 +1426,11 @@
 }
 
 .mission-card {
+  scroll-margin-top: 16px;
+  &:focus {
+    outline: 1px solid var(--accent);
+    outline-offset: 2px;
+  }
   padding: 15px 17px;
   border-radius: 15px;
   border: 1px solid var(--border);
@@ -1478,6 +1489,12 @@
   font-weight: 700;
   letter-spacing: -0.015em;
   color: #f2faf6;
+}
+
+button.mission-title {
+  text-align: left;
+  cursor: pointer;
+  &:hover { color: var(--accent-bright); }
 }
 
 .mission-sub {
@@ -1547,7 +1564,8 @@
 }
 
 .dag-stage-col {
-  flex: 1 0 272px;
+  flex: 1 0 244px;
+  min-width: 0;
   padding: 10px;
   border-radius: 12px;
   border: 1px solid var(--border);
@@ -1690,14 +1708,14 @@
 }
 
 .node-card-title {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   line-height: 1.38;
   color: #eff7f3;
 }
 
 .node-card-model {
-  font: 10.5px/1.35 var(--mono);
+  font: 11px/1.4 var(--mono);
   color: var(--text-muted);
   margin-top: 2px;
 }
@@ -2180,6 +2198,8 @@
 }
 
 .ladder-tier-row {
+  flex-shrink: 0;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2278,7 +2298,7 @@
 /* Slot Cards */
 .slot-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -2555,16 +2575,6 @@
   box-shadow: var(--shadow-card), var(--specular-top);
 }
 
-@media (max-width: 920px) {
-  .topology-canvas {
-    grid-template-columns: 1fr;
-    gap: 16px;
-  }
-  .topology-spokes {
-    display: none;
-  }
-}
-
 .topology-hub {
   text-align: center;
   padding: 20px 15px;
@@ -2816,12 +2826,21 @@
 }
 
 .ws-chip {
-  padding: 2px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 3px 9px;
   border-radius: 6px;
-  font-size: 10.5px;
+  font-size: 11.5px;
   background: rgba(62, 198, 145, 0.08);
   border: 1px solid rgba(62, 198, 145, 0.2);
   color: #8ee9c4;
+  span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  &:not(:disabled) { cursor: pointer; }
+  &:hover:not(:disabled) { background: var(--primary-soft); border-color: var(--accent); }
+  &:disabled { opacity: .6; }
 }
 
 .node-tile-tags {
@@ -2964,6 +2983,7 @@
 }
 
 .panel-head {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3253,6 +3273,7 @@
 }
 
 .ledger-table {
+  min-width: 570px;
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
@@ -3304,7 +3325,7 @@
   margin-top: 1px;
 }
 
-@media (max-width: 1120px) {
+@container canvas (max-width: 890px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -3701,7 +3722,7 @@
 }
 
 .cmd-list {
-  max-height: 360px;
+  max-height: min(360px, 80vh - 100px);
   overflow-y: auto;
   padding: 8px;
   display: flex;
@@ -3710,6 +3731,7 @@
 }
 
 .cmd-item {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 11px;
@@ -3741,6 +3763,9 @@
 }
 
 .cmd-item-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   display: block;
   font-size: 13px;
   font-weight: 600;
@@ -3864,15 +3889,158 @@
     padding: 14px 16px 28px;
   }
 
-  .header-view-title {
-    max-width: 120px;
-  }
-
   .active-wf-flow {
     display: none;
   }
 
-  .node-preset-grid {
-    grid-template-columns: 1fr;
-  }
+}
+
+.search-tools, .terminal-update {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.panel-head .search-tools { flex-wrap: wrap; flex: 0 1 auto; }
+.panel-head .search-tools:has(fleet-search) { flex-wrap: nowrap; }
+.panel-head .search-tools .btn { flex-shrink: 0; }
+
+.terminal-update {
+  justify-content: space-between;
+  min-height: 22px;
+  margin-top: 5px;
+  color: var(--text-muted);
+  font: 11px var(--mono);
+}
+
+.slot-help {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 0 0 12px;
+}
+
+.unsaved { color: var(--warning); font-size: 12px; }
+.notify-feedback.failed {
+  color: #ffb1aa;
+  background: var(--error-soft);
+  border-color: rgba(242, 109, 99, 0.36);
+}
+
+button.ledger-task-title {
+  text-align: left;
+  color: #9ce9cb;
+  cursor: pointer;
+  &:hover { text-decoration: underline; }
+}
+
+.nav-item, .prompt-title-input, .prompt-goal-input { font-size: 13.5px; }
+.header-view-title, .mission-title, .section-heading h2 { font-size: 15px; }
+.filter-pill, .wf-seg-btn, .preset-chip, .tier-pill, .target-select, .tier-toggle { font-size: 12px; }
+.tier-toggle, .quick-chip { min-height: 26px; }
+.tier-pill:disabled { cursor: default; }
+.tier-pill:disabled:not(.active), .quick-chip:disabled, .tier-toggle:disabled { opacity: .56; }
+.tier-toggle:focus-visible, .target-select:focus-visible { outline: 2px solid var(--accent); }
+.node-card-actions:empty { display: none; }
+.search-tools .section-meta { white-space: nowrap; }
+.terminal-output, .drawer-term-input, .cmd-search-input, .target-select, .target-selector-group,
+.composer-target-bar, .inbox-reply-form input, .slot-card, .node-tile { min-width: 0; }
+.mission-title, .node-card-title, .node-card-model, .node-summary, .node-diff, .swarm-node-card,
+.banner, .empty-zen, .node-error, .toast-text, .probe-banner, .forecast-winner, .sim-winner,
+.inbox-card, .notify-feedback, .mini-chip, .node-tile-name, .ledger-task-title {
+  overflow-wrap: anywhere;
+}
+.mini-chip { max-width: 100%; }
+.mini-chip span, .inline-branch-btn, .node-ws-preview > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.forecast-winner, .sim-winner { flex-wrap: wrap; }
+.forecast-winner-meta { font-family: var(--sans); font-size: 12px; }
+.header-sync-btn fleet-icon, .spin { display: inline-flex; }
+.floating-toast { max-height: 36vh; overflow: auto; }
+.floating-toast.above-input { top: 105px; bottom: auto; }
+.node-preset-card { min-width: 0; }
+
+@container workspace (max-width: 970px) {
+  .dock-metric .metric-label { display: none; }
+  .dock-metric { padding: 4px 7px; }
+  .telemetry-bar, .header-right { gap: 6px; }
+}
+
+@container workspace (max-width: 840px) {
+  .telemetry-dock { display: none; }
+  .telemetry-bar { padding-inline: 12px; }
+  .window-controls { margin-left: 0; padding-left: 4px; }
+}
+
+@container workspace (max-width: 625px) {
+  .telemetry-actions span, .attention-chip span, .header-view-icon { display: none; }
+  .header-view-title { font-size: 13px; }
+  .header-drag-spacer { min-width: 0; }
+  .fleet-main { padding: 12px; }
+}
+
+@container canvas (max-width: 990px) {
+  .active-wf-flow, .adv-summary-tag, .launch-btn kbd { display: none; }
+  .tier-pill { padding-inline: 7px; gap: 4px; }
+  .tier-selector { gap: 3px; }
+  .ladder-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dag-stage-col { padding: 7px; flex-basis: 222px; }
+  .dag-pipeline { gap: 3px; }
+  .connector-line { width: 7px; }
+  .dag-node-card { padding: 10px; }
+  .topology-canvas { grid-template-columns: 184px 30px minmax(0, 1fr); padding: 15px; }
+}
+
+@container canvas (max-width: 845px) {
+  .tier-dot, .preset-label { display: none; }
+  .tier-pill { padding-inline: 6px; }
+  .btn.adv-toggle-btn { padding-inline: 6px; }
+  .node-tile-stats, .node-tile-actions { flex-wrap: wrap; }
+  .prompt-presets-row { padding-block: 7px; }
+  .section-heading-left, .composer-toolbar { gap: 7px; }
+}
+
+@container canvas (max-width: 755px) {
+  .dag-pipeline { flex-direction: column; gap: 2px; }
+  .dag-stage-col { flex-basis: auto; padding: 9px; }
+  .stage-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr)); }
+  .stage-connector { align-self: center; transform: rotate(90deg); }
+  .mission-card-top, .onboarding-strip { flex-wrap: wrap; gap: 8px; }
+  .mission-top-right { margin-left: auto; flex-wrap: wrap; flex-shrink: 1; }
+  .topology-canvas { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .topology-hub { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; }
+  .hub-stats-grid { margin: 0; flex: 1; }
+  .topology-spokes, .hub-aura, .hub-sub { display: none; }
+  .composer-target-bar, .search-tools { flex: 1; justify-content: space-between; }
+  .search-tools fleet-search { flex: 1; }
+  .composer-actions { flex-wrap: wrap; }
+  .swarm-node-card { flex-wrap: wrap; }
+  .swarm-node-right { margin-left: auto; }
+}
+
+@container canvas (max-width: 530px) {
+  .ladder-grid, .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .workflow-segment, .filter-pills, .sim-samples { flex-wrap: wrap; border-radius: 10px; }
+  .workflow-segment .seg-tag, .collapsed-bar-right .mini-chip, .hub-title { display: none; }
+  .swarm-node-card .flex-1 { flex-basis: 70%; }
+  .swarm-branch { padding-left: min(16px, 4vw) !important; }
+  .branch-elbow { display: none; }
+  .view-intro-bar > div, .slot-footer { flex-wrap: wrap; }
+  .mission-card, .panel-card, .topology-canvas, .node-tile { padding: 10px; }
+  .search-tools, .section-heading-left { flex-basis: 100%; }
+}
+
+@media (max-width: 620px) {
+  .node-preset-grid { grid-template-columns: 1fr; }
+  .modal-panel, .fleet-modal-backdrop, .terminal-drawer { padding: 12px; }
+  .terminal-drawer { width: 100vw; }
+  .drawer-head, .modal-footer { flex-wrap: wrap; gap: 8px; }
+  .drawer-head > div:first-child { flex-basis: 100%; }
+  .cmd-item-group { display: none; }
+}
+
+@media (pointer: coarse) {
+  .btn.btn-xs, .quick-chip, .tier-pill, .tier-toggle, .filter-pill, .icon-ghost-btn { min-height: 36px; }
 }

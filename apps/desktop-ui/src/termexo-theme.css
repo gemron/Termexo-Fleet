@@ -110,7 +110,7 @@
   --text: #e6efea;
   --text-primary: var(--text);
   --text-secondary: rgba(226, 238, 232, 0.78);
-  --text-muted: rgba(214, 230, 222, 0.5);
+  --text-muted: rgba(214, 230, 222, 0.66);
 
   /* Semantic & Tier Accent Palette */
   --accent: #3ec691;
@@ -149,6 +149,6 @@
     --border-strong: color-mix(in oklab, var(--color-base-content) 17%, transparent);
     --text: var(--color-base-content);
     --text-secondary: color-mix(in srgb, var(--text) 78%, transparent);
-    --text-muted: color-mix(in srgb, var(--text) 50%, transparent);
+    --text-muted: color-mix(in srgb, var(--text) 64%, transparent);
   }
 }

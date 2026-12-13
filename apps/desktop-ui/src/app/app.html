@@ -5,11 +5,11 @@
   [class.is-maximized]="windowMaximized()"
 >
   <!-- Left Precision Sidebar -->
-  <aside class="fleet-sidebar">
+  <aside class="fleet-sidebar" [inert]="dialogOpen() || !backend.ready()">
     <div class="brand" data-tauri-drag-region>
-      <div class="brand-halo" (click)="activeTab.set('missions')" title="返回任务指挥甲板">
+      <button type="button" class="brand-halo" (click)="navigate('missions')" title="返回任务指挥甲板">
         <img src="fleet-mark.svg" alt="Termexo Fleet" class="brand-mark" />
-      </div>
+      </button>
       @if (!sidebarCollapsed()) {
         <div class="brand-meta" data-tauri-drag-region>
           <div class="brand-title" data-tauri-drag-region>Termexo Fleet</div>
@@ -53,7 +53,7 @@
           type="button"
           class="nav-item"
           [class.active]="activeTab() === 'missions'"
-          (click)="activeTab.set('missions')"
+          (click)="navigate('missions')"
           title="任务指挥甲板 (Alt+1)"
         >
           <span class="nav-left">
@@ -73,7 +73,7 @@
           type="button"
           class="nav-item"
           [class.active]="activeTab() === 'tree'"
-          (click)="activeTab.set('tree')"
+          (click)="navigate('tree')"
           title="子 Agent 蜂群树 (Alt+2)"
         >
           <span class="nav-left">
@@ -91,7 +91,7 @@
           type="button"
           class="nav-item"
           [class.active]="activeTab() === 'inbox'"
-          (click)="activeTab.set('inbox')"
+          (click)="navigate('inbox')"
           title="全局待办收件箱 (Alt+3)"
         >
           <span class="nav-left">
@@ -120,7 +120,7 @@
           type="button"
           class="nav-item"
           [class.active]="activeTab() === 'routing'"
-          (click)="activeTab.set('routing')"
+          (click)="navigate('routing')"
           title="难度天梯与账号池 (Alt+4)"
         >
           <span class="nav-left">
@@ -140,7 +140,7 @@
           type="button"
           class="nav-item"
           [class.active]="activeTab() === 'nodes'"
-          (click)="activeTab.set('nodes')"
+          (click)="navigate('nodes')"
           title="多机舰队拓扑 (Alt+5)"
         >
           <span class="nav-left">
@@ -160,7 +160,7 @@
           type="button"
           class="nav-item"
           [class.active]="activeTab() === 'analytics'"
-          (click)="openAnalyticsTab()"
+          (click)="navigate('analytics')"
           title="效能账本与通知 (Alt+6)"
         >
           <span class="nav-left">
@@ -181,8 +181,8 @@
       <div class="sidebar-mcp-card">
         <div class="mcp-card-head">
           <span class="mcp-card-title">
-            <span class="pulse-dot green live-ring"></span>
-            <span>反向 MCP 引擎</span>
+            <span class="pulse-dot" [class.green]="backend.overview().mcpServerRunning" [class.red]="!backend.overview().mcpServerRunning"></span>
+            <span>{{ backend.overview().mcpServerRunning ? '反向 MCP 引擎' : 'MCP 未就绪' }}</span>
           </span>
           <div class="mcp-card-btns">
             <button
@@ -190,6 +190,7 @@
               class="icon-micro-btn"
               [class.copied]="isCopied('mcp-local')"
               title="一键复制反向 MCP JSON"
+              [disabled]="!backend.overview().mcpServerRunning"
               (click)="copyFleetMcpConfig()"
             >
               <fleet-icon [name]="isCopied('mcp-local') ? 'check' : 'copy'" [size]="12" />
@@ -216,7 +217,7 @@
         title="反向 MCP 引擎配置"
         (click)="openMcpDrawer()"
       >
-        <span class="pulse-dot green live-ring"></span>
+        <span class="pulse-dot" [class.green]="backend.overview().mcpServerRunning" [class.red]="!backend.overview().mcpServerRunning"></span>
       </button>
     }
 
@@ -235,7 +236,7 @@
   </aside>
 
   <!-- Main Workspace -->
-  <div class="fleet-workspace">
+  <div class="fleet-workspace" [inert]="dialogOpen()">
     <!-- Unified 54px Sticky Command Header (Frameless Window Drag Bar) -->
     <header class="telemetry-bar" data-tauri-drag-region>
       <div class="header-identity" data-tauri-drag-region>
@@ -254,7 +255,7 @@
           <button
             type="button"
             class="dock-metric"
-            (click)="activeTab.set('nodes')"
+            (click)="navigate('nodes')"
             title="查看多机舰队拓扑"
           >
             <span
@@ -272,7 +273,7 @@
           <button
             type="button"
             class="dock-metric"
-            (click)="activeTab.set('missions')"
+            (click)="navigate('missions')"
             title="当前运行中的 Agent 并发数"
           >
             <fleet-icon name="bolt" [size]="12" class="text-primary" />
@@ -285,12 +286,12 @@
           <button
             type="button"
             class="dock-metric"
-            (click)="activeTab.set('routing')"
+            (click)="navigate('routing')"
             title="查看账号与模型槽位健康率"
           >
             <fleet-icon name="shield" [size]="12" />
             <span class="metric-label">健康</span>
-            <strong class="metric-val tabular-nums">{{ healthySlotRate() }}%</strong>
+            <strong class="metric-val tabular-nums">{{ backend.slots().length ? healthySlotRate() + '%' : '—' }}</strong>
           </button>
 
           @if (backend.analytics().totalRuns > 0) {
@@ -298,7 +299,7 @@
             <button
               type="button"
               class="dock-metric savings"
-              (click)="openAnalyticsTab()"
+              (click)="navigate('analytics')"
               title="查看难度路由估算节省"
             >
               <fleet-icon name="chart" [size]="12" />
@@ -311,8 +312,8 @@
         @if (backend.attention().length > 0) {
           <button
             type="button"
-            class="attention-chip"
-            (click)="activeTab.set('inbox')"
+            class="attention-chip" title="查看待办"
+            (click)="navigate('inbox')"
           >
             <fleet-icon name="alert" [size]="13" />
             <span>{{ backend.attention().length }} 项待处理</span>
@@ -323,14 +324,14 @@
           <button
             type="button"
             class="btn btn-xs btn-ghost header-sync-btn"
-            [disabled]="backend.busy()"
+            [disabled]="backend.busy() || syncing()"
             (click)="triggerRefresh()"
             title="立即同步全部 Termexo 节点状态"
           >
-            <fleet-icon name="refresh" [size]="13" [class.spin]="backend.busy()" />
+            <fleet-icon name="refresh" [size]="13" [class.spin]="syncing()" />
             <span>同步</span>
           </button>
-          <button type="button" class="btn btn-xs btn-primary" (click)="openNewNodeModal()">
+          <button type="button" class="btn btn-xs btn-primary" title="连接 Termexo" [disabled]="!backend.ready()" (click)="openNewNodeModal()">
             <fleet-icon name="plus" [size]="13" />
             <span>连接 Termexo</span>
           </button>
@@ -386,6 +387,22 @@
     <!-- Scrollable Main Canvas -->
     <main class="fleet-main">
       <div class="main-container">
+        @if (!backend.ready()) {
+          <div class="empty-zen" role="status">
+            <fleet-icon [name]="backend.syncError() ? 'alert' : 'refresh'" [class.spin]="!backend.syncError()" [size]="22" />
+            <h3>{{ backend.syncError() ? '无法读取舰队状态' : '正在读取舰队状态…' }}</h3>
+            @if (backend.syncError()) {
+              <p>{{ backend.syncError() }}</p>
+              <button class="btn btn-sm btn-primary mt-3" [disabled]="syncing()" (click)="triggerRefresh()">重新加载</button>
+            }
+          </div>
+        } @else {
+        @if (backend.syncError()) {
+          <div class="banner banner-error" role="alert">
+            <span class="flex-1">状态更新失败，当前显示上次的数据。{{ backend.syncError() }}</span>
+            <button class="btn btn-xs btn-outline" [disabled]="syncing()" (click)="triggerRefresh()">重试</button>
+          </div>
+        }
         @if (backend.error()) {
           <div class="banner banner-error" role="alert">
             <fleet-icon name="alert" [size]="15" />
@@ -420,16 +437,16 @@
           @case ('missions') {
             <section class="composer-shell" [class.is-collapsed]="composerCollapsed()">
               @if (composerCollapsed()) {
-                <div class="composer-collapsed-bar" (click)="toggleComposerCollapsed()">
+                <button type="button" class="composer-collapsed-bar" (click)="startWriting()">
                   <div class="collapsed-bar-left">
                     <span class="collapsed-plus"><fleet-icon name="sparkles" [size]="14" /></span>
-                    <span class="collapsed-prompt">输入自然语言需求，智能路由到 Termexo 舰队执行...</span>
+                    <span class="collapsed-prompt">{{ missionTitle() || missionGoal() || '描述任务目标，交给 Termexo 执行' }}</span>
                   </div>
                   <div class="collapsed-bar-right">
                     <span class="mini-chip">{{ activeWorkflowOption().shortTitle }}</span>
                     <span class="btn btn-xs btn-primary">展开下发面板</span>
                   </div>
-                </div>
+                </button>
               } @else {
                 <!-- Top Control Strip: Workflow Segmented Tabs + Target Context -->
                 <div class="composer-top-strip">
@@ -473,10 +490,16 @@
                         class="target-select"
                         [ngModel]="resolvedNodeId()"
                         (ngModelChange)="selectMissionNode($event)"
-                        title="默认 Termexo 节点"
+                        title="默认 Termexo 节点" aria-label="默认 Termexo 节点"
+                        [disabled]="!backend.nodes().length"
                       >
+                        @if (backend.nodes().length && !nodeNames().has(resolvedNodeId())) {
+                          <option [value]="resolvedNodeId()" disabled>节点已移除</option>
+                        }
                         @for (node of backend.nodes(); track node.id) {
-                          <option [value]="node.id">{{ node.name }}</option>
+                          <option [value]="node.id">{{ node.name }}{{ node.status !== 'online' ? ' · 离线' : '' }}</option>
+                        } @empty {
+                          <option value="">未连接</option>
                         }
                       </select>
                       <span class="target-slash">/</span>
@@ -486,11 +509,17 @@
                       <select
                         class="target-select"
                         [ngModel]="resolvedWorkspaceId()"
-                        (ngModelChange)="selectedWorkspaceId.set($event)"
+                        (ngModelChange)="selectedWorkspaceId.set($event); pinTarget()"
+                        aria-label="目标工作区" [disabled]="!activeNodeSnapshot()?.workspaces?.length"
                         [title]="selectedWorkspaceMeta()?.projectPath || '目标工作区'"
                       >
+                        @if (activeNodeSnapshot()?.workspaces?.length && !selectedWorkspaceMeta()) {
+                          <option [value]="resolvedWorkspaceId()" disabled>工作区已移除</option>
+                        }
                         @for (ws of activeNodeSnapshot()?.workspaces ?? []; track ws.id) {
                           <option [value]="ws.id">{{ ws.name }}</option>
+                        } @empty {
+                          <option value="">暂无工作区</option>
                         }
                       </select>
                     </div>
@@ -511,11 +540,14 @@
                   <div class="prompt-title-row">
                     <input
                       type="text"
-                      class="prompt-title-input"
+                      class="prompt-title-input" aria-label="任务标题"
                       placeholder="任务标题（可选，留空自动从首句提取）"
                       [ngModel]="missionTitle()"
-                      (ngModelChange)="missionTitle.set($event)"
+                      (ngModelChange)="pinTarget(); missionTitle.set($event)"
                     />
+                    @if (previousPrompt()) {
+                      <button class="prompt-clear-btn" type="button" (click)="undoPrompt()">恢复上次输入</button>
+                    }
                     @if (missionTitle() || missionGoal()) {
                       <button
                         type="button"
@@ -530,11 +562,11 @@
                   </div>
 
                   <textarea
-                    class="prompt-goal-input"
+                    class="prompt-goal-input" aria-label="任务目标"
                     rows="2"
                     placeholder="用自然语言描述目标、改动范围与验收标准…… 按 Ctrl+Enter 立即智能路由并执行"
                     [ngModel]="missionGoal()"
-                    (ngModelChange)="missionGoal.set($event)"
+                    (ngModelChange)="pinTarget(); missionGoal.set($event)"
                     (keydown)="handleGoalKeydown($event)"
                   ></textarea>
 
@@ -568,7 +600,9 @@
                           type="button"
                           class="tier-pill"
                           [class]="'tier-pill tone-' + opt.tone"
-                          [class.active]="selectedDifficulty() === opt.id"
+                          [class.active]="selectedWorkflow() === 'planner_dag' ? opt.id === 'L3' : selectedDifficulty() === opt.id"
+                          [disabled]="selectedWorkflow() === 'planner_dag'"
+                          [attr.aria-pressed]="selectedWorkflow() === 'planner_dag' ? opt.id === 'L3' : selectedDifficulty() === opt.id"
                           [title]="opt.hint + ' (' + opt.costHint + ')'"
                           (click)="selectedDifficulty.set(opt.id)"
                         >
@@ -626,11 +660,11 @@
                     <button
                       type="button"
                       class="btn btn-sm btn-primary launch-btn"
-                      [disabled]="backend.busy()"
+                      [disabled]="backend.busy() || launching() || !!launchIssue() || !!plannerIssue() || !missionGoal().trim()"
                       (click)="launchMission()"
                     >
-                      <fleet-icon name="play" [size]="11" />
-                      <span>智能路由并执行</span>
+                      <fleet-icon [name]="launching() ? 'refresh' : 'play'" [class.spin]="launching()" [size]="11" />
+                      <span>{{ launching() ? '正在下发…' : '智能路由并执行' }}</span>
                       <kbd class="kbd-chip dark">Ctrl ↵</kbd>
                     </button>
                   </div>
@@ -738,7 +772,7 @@
 
                 <!-- Live Route Forecast Ribbon -->
                 @let preview = composerRoutePreview();
-                <div class="route-forecast-ribbon" [class.no-winner]="!preview.winner">
+                <div class="route-forecast-ribbon" [class.no-winner]="!preview.winner || !!launchIssue() || !!plannerIssue()">
                   <div class="forecast-left">
                     <span class="forecast-badge">
                       <fleet-icon name="route" [size]="12" />
@@ -752,19 +786,30 @@
 
                   <div class="forecast-right">
                     <fleet-icon name="arrow-right" [size]="12" class="forecast-arrow-icon" />
-                    @if (preview.winner; as win) {
+                    @if (plannerIssue() && !launchIssue()) {
+                      <span class="forecast-empty">{{ plannerIssue() }}</span>
+                      <button type="button" class="inline-action-link" (click)="advancedComposerOpen.set(true)">调整设置</button>
+                      <button type="button" class="inline-action-link" (click)="openMcpDrawer()">配置说明</button>
+                    } @else if (launchIssue()) {
+                      <span class="forecast-empty" role="status">{{ launchIssue() }}</span>
+                      @if (backend.nodes().length && !selectedWorkspaceMeta()) {
+                        <button class="inline-action-link" (click)="navigate('nodes')">检查节点</button>
+                      }
+                    } @else if (preview.winner; as win) {
                       @let winBadge = agentBadge(win.agentType);
-                      <span class="forecast-winner">
+                      <span class="forecast-winner" [title]="win.label">
                         <span class="mini-emblem" [class]="'mini-emblem ag-' + winBadge.tone">{{ winBadge.short }}</span>
-                        <strong>{{ win.label }}</strong>
-                        <span class="forecast-winner-meta">{{ win.nodeId }} · {{ win.modelName || winBadge.name }}</span>
+                        <strong>{{ win.modelName || winBadge.name }}</strong>
+                        <span class="forecast-winner-meta">{{ nodeNames().get(win.nodeId) }}</span>
+                        @if (win.nodeId !== resolvedNodeId()) { <span class="mini-chip">跨机候选</span> }
+                        @if (win.supportedTiers.length && !win.supportedTiers.includes(preview.tier)) {
+                          <span class="mini-chip">备选档位</span>
+                        }
                       </span>
                     } @else {
                       <span class="forecast-empty">
-                        暂无可用健康槽位
-                        <button type="button" class="inline-action-link" (click)="activeTab.set('nodes')">
-                          检查节点
-                        </button>
+                        {{ selectedExecutionMode() === 'terminal' ? '未匹配到可用终端，请检查账号或切换任务看板' : '暂无匹配槽位，请检查节点标签、Agent 和并发占用' }}
+                        <button type="button" class="inline-action-link" (click)="navigate('routing')">检查账号池</button>
                       </span>
                     }
                   </div>
@@ -775,12 +820,12 @@
             <!-- Live DAG Pipeline Header & Filter Bar -->
             <div class="section-heading">
               <div class="section-heading-left">
-                <h2>任务流水线（DAG）</h2>
-                <div class="filter-pills" role="tablist" aria-label="按任务状态筛选">
+                <h2>任务流水线</h2>
+                <div class="filter-pills" role="group" aria-label="按任务状态筛选">
                   <button
                     type="button"
                     class="filter-pill"
-                    [class.active]="missionFilter() === 'all'"
+                    [class.active]="missionFilter() === 'all'" [attr.aria-pressed]="missionFilter() === 'all'"
                     (click)="missionFilter.set('all')"
                   >
                     全部 <span class="pill-cnt tabular-nums">{{ missionStatusCounts().all }}</span>
@@ -788,7 +833,7 @@
                   <button
                     type="button"
                     class="filter-pill"
-                    [class.active]="missionFilter() === 'active'"
+                    [class.active]="missionFilter() === 'active'" [attr.aria-pressed]="missionFilter() === 'active'"
                     (click)="missionFilter.set('active')"
                   >
                     进行中
@@ -799,7 +844,7 @@
                   <button
                     type="button"
                     class="filter-pill"
-                    [class.active]="missionFilter() === 'completed'"
+                    [class.active]="missionFilter() === 'completed'" [attr.aria-pressed]="missionFilter() === 'completed'"
                     (click)="missionFilter.set('completed')"
                   >
                     已完成
@@ -810,7 +855,7 @@
                   <button
                     type="button"
                     class="filter-pill"
-                    [class.active]="missionFilter() === 'failed'"
+                    [class.active]="missionFilter() === 'failed'" [attr.aria-pressed]="missionFilter() === 'failed'"
                     (click)="missionFilter.set('failed')"
                   >
                     失败
@@ -821,7 +866,7 @@
                   <button
                     type="button"
                     class="filter-pill"
-                    [class.active]="missionFilter() === 'cancelled'"
+                    [class.active]="missionFilter() === 'cancelled'" [attr.aria-pressed]="missionFilter() === 'cancelled'"
                     (click)="missionFilter.set('cancelled')"
                   >
                     已取消
@@ -831,9 +876,10 @@
                   </button>
                 </div>
               </div>
-              <span class="section-meta tabular-nums">
-                显示 {{ filteredMissionsWithDag().length }} / {{ missionsWithDag().length }} 个 Mission
-              </span>
+              <div class="search-tools">
+                <span class="section-meta tabular-nums" role="status">{{ filteredMissionsWithDag().length }} / {{ missionsWithDag().length }}</span>
+                <fleet-search label="搜索任务、模型或分支" [(query)]="missionQuery" />
+              </div>
             </div>
 
             <!-- Mission DAG List -->
@@ -842,24 +888,25 @@
                 <div class="zen-ring subtle">
                   <fleet-icon name="workflow" [size]="22" />
                 </div>
-                <h3>当前筛选条件下暂无 Mission</h3>
-                <p>你可以在上方指挥甲板输入一句需求立刻启动流水线，或切换查看全部任务。</p>
-                @if (missionFilter() !== 'all') {
-                  <button type="button" class="btn btn-xs btn-outline mt-3" (click)="missionFilter.set('all')">
-                    显示全部 Mission
-                  </button>
+                @if (missionsWithDag().length) {
+                  <h3>没有匹配的任务</h3>
+                  <button type="button" class="btn btn-xs btn-outline mt-3" (click)="resetMissionFilter()">清除筛选</button>
+                } @else {
+                  <h3>还没有任务</h3>
+                  <p>选择工作区，输入目标或使用快捷模板开始。</p>
+                  <button class="btn btn-sm btn-outline mt-3" (click)="startWriting()">编写第一个任务</button>
                 }
               </div>
             } @else {
               <div class="mission-list">
                 @for (group of filteredMissionsWithDag(); track group.mission.id) {
                   @let folded = isMissionCollapsed(group.mission.id);
-                  <section class="mission-card" [class.is-folded]="folded">
+                  <section class="mission-card" [class.is-folded]="folded" tabindex="-1" [id]="'mission-' + group.mission.id">
                     <div class="mission-card-top">
                       <div class="mission-head-left">
                         <button
                           type="button"
-                          class="fold-btn"
+                          class="fold-btn" [attr.aria-expanded]="!folded"
                           (click)="toggleMissionCollapsed(group.mission.id)"
                           [title]="folded ? '展开 DAG 流水线' : '折叠 DAG 流水线'"
                         >
@@ -868,7 +915,8 @@
 
                         <div class="min-w-0">
                           <div class="mission-title-row">
-                            <span class="mission-title">{{ group.mission.title }}</span>
+                            <button type="button" class="mission-title" [title]="group.mission.goalPrompt"
+                              [attr.aria-expanded]="!folded" (click)="toggleMissionCollapsed(group.mission.id)">{{ group.mission.title }}</button>
                             <span class="status-chip" [class]="'status-chip st-' + group.mission.status">
                               @if (group.mission.status === 'running') {
                                 <span class="pulse-dot green tiny"></span>
@@ -902,16 +950,21 @@
                           </div>
                           <span class="progress-num tabular-nums">{{ group.progress }}%</span>
                         </div>
-                        <button
-                          type="button"
-                          class="btn btn-xs btn-outline"
-                          (click)="backend.advanceMissionDag(group.mission.id)"
-                          [disabled]="backend.busy()"
-                          title="扫描依赖已满足的待执行节点并立即派发"
-                        >
-                          <fleet-icon name="bolt" [size]="12" />
-                          <span>推进就绪节点</span>
+                        <button type="button" class="btn btn-xs btn-ghost" (click)="reuseMission(group.mission)" title="复制标题和目标到下发区，不自动执行">
+                          <fleet-icon name="copy" [size]="12" />复用目标
                         </button>
+                        @if (group.readyCount) {
+                          <button
+                            type="button"
+                            class="btn btn-xs btn-outline"
+                            (click)="advance(group.mission.id)"
+                            [disabled]="backend.busy()"
+                            title="扫描依赖已满足的待执行节点并立即派发"
+                          >
+                            <fleet-icon name="bolt" [size]="12" />
+                            <span>推进 {{ group.readyCount }} 个就绪节点</span>
+                          </button>
+                        }
                       </div>
                     </div>
 
@@ -920,7 +973,7 @@
                         @for (col of group.stages; track col.stage; let lastStage = $last) {
                           <div class="dag-stage-col">
                             <div class="stage-header">
-                              <span class="stage-index">STAGE 0{{ col.stage + 1 }}</span>
+                              <span class="stage-index">阶段 {{ col.stage + 1 }}</span>
                               <span class="stage-count tabular-nums">{{ col.tasks.length }} 节点</span>
                             </div>
 
@@ -957,12 +1010,12 @@
                                       @if (task.status === 'running') {
                                         <span class="pulse-dot green tiny"></span>
                                       }
-                                      {{ statusLabel(task.status) }}
+                                      {{ task.status === 'pending' && dependenciesCompleted(task, group.tasks) ? '待派发' : statusLabel(task.status) }}
                                     </span>
                                     @if (task.assignedNodeId) {
-                                      <span class="mini-chip">
+                                      <span class="mini-chip" [title]="task.assignedNodeId">
                                         <fleet-icon name="server" [size]="10" />
-                                        {{ task.assignedNodeId }}
+                                        <span>{{ nodeNames().get(task.assignedNodeId) || task.assignedNodeId }}</span>
                                       </span>
                                     }
                                     @if (task.excludeModelFamily) {
@@ -1004,7 +1057,7 @@
                                         class="btn btn-xs btn-primary btn-outline"
                                         [disabled]="backend.busy() || !dependenciesCompleted(task, group.tasks)"
                                         [title]="dependenciesCompleted(task, group.tasks) ? '立即路由并派发到 Termexo' : '等待上游依赖节点完成'"
-                                        (click)="backend.dispatchTask(task.id)"
+                                        (click)="taskAction(task, 'dispatch')"
                                       >
                                         <fleet-icon name="play" [size]="10" />
                                         <span>立即派发</span>
@@ -1015,17 +1068,18 @@
                                         type="button"
                                         class="btn btn-xs btn-warning btn-outline"
                                         [disabled]="backend.busy() || !dependenciesCompleted(task, group.tasks)"
-                                        (click)="backend.retryTaskWithEscalation(task.id)"
+                                        (click)="taskAction(task, 'retry')"
                                       >
                                         <fleet-icon name="refresh" [size]="11" />
-                                        <span>升档重试</span>
+                                        <span>重新派发</span>
                                       </button>
                                     }
-                                    @if (task.status === 'waiting_input' || task.status === 'waiting_approval') {
+                                    @if (task.assignedNodeId && task.termexoTerminalId && (task.status === 'waiting_input' || task.status === 'waiting_approval')) {
                                       <button
                                         type="button"
                                         class="btn btn-xs btn-success btn-outline"
-                                        (click)="nudgeWaitingTask(task)"
+                                        [disabled]="sending()[terminalKey(task.assignedNodeId, task.termexoTerminalId)]"
+                                        (click)="sendReply(task.assignedNodeId, task.termexoTerminalId, '继续执行当前任务，完成后输出改动摘要。')"
                                       >
                                         <fleet-icon name="bolt" [size]="11" />
                                         <span>唤醒继续</span>
@@ -1044,15 +1098,14 @@
                                       task.status === 'waiting_input' ||
                                       task.status === 'waiting_approval'
                                     ) {
-                                      <button
-                                        type="button"
-                                        class="btn btn-xs btn-ghost text-error"
-                                        [disabled]="backend.busy()"
-                                        (click)="backend.cancelTask(task.id)"
-                                      >
-                                        <fleet-icon name="stop" [size]="10" />
-                                        <span>停止</span>
-                                      </button>
+                                      @if (stopConfirmId() === task.id) {
+                                        <button class="btn btn-xs btn-ghost" (click)="stopConfirmId.set('')">取消</button>
+                                        <button class="btn btn-xs btn-danger-confirm" [disabled]="backend.busy()" (click)="taskAction(task, 'stop')">确认停止</button>
+                                      } @else {
+                                        <button class="btn btn-xs btn-ghost text-error" [disabled]="backend.busy()" (click)="stopConfirmId.set(task.id)">
+                                          <fleet-icon name="stop" [size]="10" />停止
+                                        </button>
+                                      }
                                     }
                                     @if (task.assignedNodeId && task.termexoTerminalId) {
                                       <button
@@ -1087,18 +1140,21 @@
 
           <!-- ==================== 2. SWARM TREE ==================== -->
           @case ('tree') {
-            <header class="view-intro">
+            <header class="view-intro-bar">
               <p>{{ activeViewMeta().subtitle }}</p>
+              <fleet-search label="搜索任务或子 Agent" [(query)]="treeQuery" />
             </header>
 
-            @if (taskTreeByMission().length === 0) {
+            @if (!taskTreeByMission().length && treeQuery()) {
+              <div class="panel-empty">没有匹配的蜂群 <button class="inline-action-link" (click)="treeQuery.set('')">清除搜索</button></div>
+            } @else if (taskTreeByMission().length === 0) {
               <div class="empty-zen">
                 <div class="zen-ring subtle">
                   <fleet-icon name="tree" [size]="26" />
                 </div>
                 <h3>尚无运行中的蜂群任务</h3>
                 <p>从任务指挥甲板发起一个任务，父 Agent 通过反向 MCP 派生的子 Agent 将实时呈现在此。</p>
-                <button type="button" class="btn btn-sm btn-primary mt-4" (click)="activeTab.set('missions')">
+                <button type="button" class="btn btn-sm btn-primary mt-4" (click)="navigate('missions')">
                   前往任务指挥甲板
                 </button>
               </div>
@@ -1110,6 +1166,7 @@
                       <div class="min-w-0">
                         <div class="mission-title-row">
                           <span class="mission-title">{{ group.mission.title }}</span>
+                          <button class="inline-action-link" (click)="locateMission(group.mission.id)">查看流水线</button>
                           <span class="status-chip" [class]="'status-chip st-' + group.mission.status">
                             {{ statusLabel(group.mission.status) }}
                           </span>
@@ -1190,7 +1247,7 @@
                               </div>
 
                               <div class="swarm-node-meta">
-                                <span>{{ task.assignedNodeId || '待分配' }}</span>
+                                <span>{{ nodeNames().get(task.assignedNodeId ?? '') || task.assignedNodeId || '待分配' }}</span>
                                 <span>·</span>
                                 <span>{{ badge.name }} / {{ task.assignedModelName || '默认模型' }}</span>
                                 @if (task.worktreeBranch) {
@@ -1392,9 +1449,20 @@
                   }
                 </div>
               </div>
-              <span class="section-meta">点击下方 L1–L4 胶囊即时切换该槽位承接的难度档位</span>
+              <fleet-search label="搜索账号、模型或节点" [(query)]="slotQuery" />
             </div>
 
+            <p class="slot-help">选择优先承接的档位，点击后立即保存。未选择时可承接所有档位。</p>
+            @if (!filteredSlots().length) {
+              <div class="panel-empty">
+                @if (slotQuery() || slotNodeFilter() !== 'all') {
+                  没有匹配的槽位 <button class="inline-action-link" (click)="slotQuery.set(''); slotNodeFilter.set('all')">清除筛选</button>
+                } @else {
+                  尚未同步到可用账号。请在 Termexo 配置模型和账号后同步节点。
+                  <button class="inline-action-link" (click)="navigate('nodes')">查看节点</button>
+                }
+              </div>
+            }
             <div class="slot-grid">
               @for (slot of filteredSlots(); track slot.id) {
                 @let badge = agentBadge(slot.agentType);
@@ -1406,7 +1474,7 @@
                       <div class="slot-sub">{{ slot.nodeId }} · {{ slot.modelName || badge.name }} · {{ slot.modelFamily }}</div>
                     </div>
                     <span class="health-pill" [class]="'health-pill h-' + slot.health">
-                      {{ slot.health === 'healthy' ? '健康' : slot.health === 'rate_limited' ? '限流冷却' : '需重登' }}
+                      {{ slot.health === 'healthy' ? '健康' : slot.health === 'rate_limited' ? '限流冷却' : slot.health === 'disabled' ? '已禁用' : '需重登' }}
                     </span>
                   </div>
 
@@ -1446,19 +1514,23 @@
                           class="tier-toggle"
                           [class]="'tier-toggle ' + tierToneClass(tier)"
                           [class.on]="slot.supportedTiers.includes(tier)"
-                          (click)="backend.toggleSlotTier(slot, tier)"
+                          [attr.aria-pressed]="slot.supportedTiers.includes(tier)"
+                          [disabled]="!!savingSlot()"
+                          (click)="changeSlot(slot, tier)"
                         >
                           {{ tier }}
                         </button>
                       }
                     </div>
-                    @if (slot.health !== 'healthy') {
+                    @if (savingSlot() === slot.id) {
+                      <span role="status" class="section-meta">保存中…</span>
+                    } @else if (slot.health !== 'healthy') {
                       <button
                         type="button"
                         class="btn btn-xs btn-warning btn-outline"
-                        (click)="backend.resetSlotHealth(slot.id)"
+                        [disabled]="!!savingSlot()" (click)="changeSlot(slot)"
                       >
-                        立即恢复
+                        重置状态
                       </button>
                     }
                   </div>
@@ -1469,24 +1541,35 @@
 
           <!-- ==================== 4. GLOBAL ATTENTION INBOX ==================== -->
           @case ('inbox') {
-            <header class="view-intro">
+            <header class="view-intro-bar">
               <p>{{ activeViewMeta().subtitle }}</p>
+              <fleet-search label="搜索待办、节点或状态" [(query)]="inboxQuery" />
             </header>
 
-            @if (backend.attention().length === 0) {
+            @if (filteredInbox().length === 0 && inboxQuery()) {
+              <div class="panel-empty">没有匹配的待办 <button class="inline-action-link" (click)="inboxQuery.set('')">清除搜索</button></div>
+            } @else if (!backend.attention().length && (!onlineNodeCount() || onlineNodeCount() < backend.nodes().length)) {
+              <div class="empty-zen">
+                <h3>{{ onlineNodeCount() ? '在线节点暂无待办' : '暂无在线节点' }}</h3>
+                <p>节点连接后才能更新其待办信息。</p>
+                <button class="btn btn-sm btn-outline mt-3" (click)="navigate('nodes')">检查节点</button>
+              </div>
+            } @else if (backend.attention().length === 0) {
               <div class="empty-zen">
                 <div class="zen-ring">
                   <fleet-icon name="check" [size]="28" />
                 </div>
-                <h3>所有舰队节点运行平稳</h3>
+                <h3>当前没有待办</h3>
                 <p>当前没有任何终端卡在等待审批、输入或登录过期状态，你可以专注推进其他任务。</p>
-                <button type="button" class="btn btn-sm btn-outline mt-4" (click)="activeTab.set('missions')">
+                <button type="button" class="btn btn-sm btn-outline mt-4" (click)="navigate('missions')">
                   返回任务指挥甲板
                 </button>
               </div>
             } @else {
               <div class="inbox-list">
-                @for (item of backend.attention(); track item.id) {
+                @for (item of filteredInbox(); track item.id) {
+                  @let key = terminalKey(item.nodeId, item.terminalId);
+                  @let linked = tasksById().get(item.missionTaskId ?? '');
                   <article class="inbox-card" [class]="'inbox-card tone-' + attentionKindTone(item.kind)">
                     <div class="inbox-head">
                       <div class="inbox-top">
@@ -1499,6 +1582,9 @@
                           {{ item.nodeName }}
                         </span>
                         <span class="inbox-time">{{ formatRelativeTime(item.detectedAtMs) }}</span>
+                        @if (linked) {
+                          <button class="inline-action-link" (click)="locateMission(linked.missionId)">查看流水线</button>
+                        }
                       </div>
 
                       @if (item.terminalId) {
@@ -1521,7 +1607,7 @@
                           <button
                             type="button"
                             class="quick-chip"
-                            (click)="sendQuickReply(item.id, item.nodeId, item.terminalId, qr.text)"
+                            [disabled]="sending()[key]" (click)="sendReply(item.nodeId, item.terminalId, qr.text)"
                           >
                             {{ qr.label }}
                           </button>
@@ -1532,19 +1618,20 @@
                           type="text"
                           class="input input-sm flex-1 font-mono text-xs"
                           placeholder="输入自定义回复指令，按 Enter 发送到对应 Termexo 终端..."
-                          [ngModel]="replyDrafts()[item.id] || ''"
-                          (ngModelChange)="updateReplyDraft(item.id, $event)"
-                          (keydown.enter)="sendAttentionReply(item.id, item.nodeId, item.terminalId)"
+                          [ngModel]="replyDrafts()[key] || ''"
+                          (ngModelChange)="updateReplyDraft(key, $event)"
+                          (keydown)="replyKeydown($event, item.nodeId, item.terminalId)"
                         />
                         <button
                           type="button"
                           class="btn btn-sm btn-primary"
-                          (click)="sendAttentionReply(item.id, item.nodeId, item.terminalId)"
+                          [disabled]="sending()[key] || !replyDrafts()[key]?.trim()" (click)="sendReply(item.nodeId, item.terminalId)"
                         >
                           <fleet-icon name="send" [size]="12" />
-                          <span>发送</span>
+                          <span>{{ sending()[key] ? '发送中…' : '发送' }}</span>
                         </button>
                       </div>
+                      @if (sendErrors()[key]) { <div class="node-error" role="alert">{{ sendErrors()[key] }}</div> }
                     }
                   </article>
                 }
@@ -1555,7 +1642,7 @@
           <!-- ==================== 5. FLEET TOPOLOGY ==================== -->
           @case ('nodes') {
             <header class="view-intro-bar">
-              <p>{{ activeViewMeta().subtitle }}</p>
+              <fleet-search label="搜索机器、标签或工作区" [(query)]="nodeQuery" />
               <div class="flex gap-2 shrink-0">
                 <button type="button" class="btn btn-sm btn-outline" (click)="openMcpDrawer()">
                   <fleet-icon name="copy" [size]="13" />
@@ -1590,8 +1677,8 @@
                 </div>
 
                 <button type="button" class="hub-mcp-btn" (click)="openMcpDrawer()" title="查看反向 MCP 配置">
-                  <span class="pulse-dot green tiny"></span>
-                  <span>MCP :7425</span>
+                  <span class="pulse-dot tiny" [class.green]="backend.overview().mcpServerRunning" [class.red]="!backend.overview().mcpServerRunning"></span>
+                  <span>{{ backend.overview().mcpServerRunning ? 'MCP 配置' : 'MCP 未就绪' }}</span>
                 </button>
               </div>
 
@@ -1614,7 +1701,10 @@
                 </div>
               } @else {
                 <div class="topology-nodes">
-                  @for (node of backend.nodes(); track node.id) {
+                  @if (!filteredNodes().length) {
+                    <div class="panel-empty">没有匹配的节点 <button class="inline-action-link" (click)="nodeQuery.set('')">清除搜索</button></div>
+                  }
+                  @for (node of filteredNodes(); track node.id) {
                     @let os = nodeOsTag(node);
                     @let snap = backend.snapshots()[node.id];
                     <article class="node-tile" [class.offline]="node.status !== 'online'">
@@ -1670,9 +1760,23 @@
 
                       @if (snap?.workspaces?.length) {
                         <div class="node-ws-preview">
-                          @for (ws of snap!.workspaces.slice(0, 3); track ws.id) {
-                            <span class="ws-chip" [title]="ws.projectPath">{{ ws.name }}</span>
+                          @let expanded = expandedWorkspaces()[node.id] || !!nodeQuery().trim();
+                          @for (ws of expanded ? snap!.workspaces : snap!.workspaces.slice(0, 3); track ws.id) {
+                            <button type="button" class="ws-chip" [disabled]="node.status !== 'online'"
+                              [title]="'在此工作区编写任务 · ' + ws.projectPath" (click)="writeInWorkspace(node.id, ws.id)">
+                              <fleet-icon name="folder" [size]="11" /> <span>{{ ws.name }}</span>
+                              <fleet-icon name="arrow-right" [size]="11" />
+                            </button>
                           }
+                          @if (snap!.workspaces.length > 3 && !nodeQuery().trim()) {
+                            <button class="inline-action-link" [attr.aria-expanded]="!!expanded" (click)="toggleWorkspaces(node.id)">
+                              {{ expanded ? '收起' : '另有 ' + (snap!.workspaces.length - 3) + ' 个工作区' }}
+                            </button>
+                          }
+                        </div>
+                      } @else if (node.status === 'online') {
+                        <div class="node-ws-preview">
+                          <span class="section-meta">请先在 Termexo 打开工作区，然后同步节点。</span>
                         </div>
                       }
 
@@ -1703,7 +1807,7 @@
                             <button
                               type="button"
                               class="btn btn-xs btn-danger-confirm"
-                              (click)="confirmRemoveNode(node.id)"
+                              [disabled]="backend.busy()" (click)="confirmRemoveNode(node.id)"
                             >
                               确认移除
                             </button>
@@ -1716,7 +1820,7 @@
                               type="button"
                               class="btn btn-xs btn-outline"
                               [disabled]="backend.busy()"
-                              (click)="backend.syncNode(node.id)"
+                              (click)="syncNode(node)"
                             >
                               <fleet-icon name="refresh" [size]="11" />
                               <span>同步</span>
@@ -1748,10 +1852,10 @@
                 type="button"
                 class="btn btn-sm btn-outline shrink-0"
                 [disabled]="backend.busy()"
-                (click)="triggerTestNotification()"
+                (click)="saveNotificationConfig(true)"
               >
                 <fleet-icon name="bell" [size]="13" />
-                <span>发送测试告警</span>
+                <span>{{ notificationDirty() ? '保存并发送测试告警' : '发送测试告警' }}</span>
               </button>
             </header>
 
@@ -1878,14 +1982,13 @@
                     支持飞书 / 企业微信 / Slack / 通用 JSON Webhook，或直接复用已连接 Termexo 的微信通知通道
                   </p>
                 </div>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  [disabled]="backend.busy()"
-                  (click)="saveNotificationConfig()"
-                >
-                  保存配置
-                </button>
+                <div class="search-tools">
+                  @if (notificationDirty()) {
+                    <span class="unsaved">未保存</span>
+                    <button class="btn btn-sm btn-ghost" [disabled]="backend.busy()" (click)="syncNotificationFormFromState()">还原</button>
+                  }
+                  <button class="btn btn-sm btn-primary" [disabled]="backend.busy() || !notificationDirty()" (click)="saveNotificationConfig()">保存配置</button>
+                </div>
               </div>
 
               <div class="notify-grid">
@@ -1898,7 +2001,7 @@
                     <label class="ui-switch">
                       <input
                         type="checkbox"
-                        [ngModel]="notifyWebhookEnabled()"
+                        aria-label="启用 Webhook" [ngModel]="notifyWebhookEnabled()"
                         (ngModelChange)="notifyWebhookEnabled.set($event)"
                       />
                       <span class="switch-track"></span>
@@ -1908,7 +2011,7 @@
                     type="url"
                     class="input input-sm font-mono w-full mt-3"
                     placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                    [ngModel]="notifyWebhookUrl()"
+                    aria-label="Webhook 地址" [ngModel]="notifyWebhookUrl()"
                     (ngModelChange)="notifyWebhookUrl.set($event)"
                   />
                   <div class="notify-tags">
@@ -1928,7 +2031,7 @@
                     <label class="ui-switch">
                       <input
                         type="checkbox"
-                        [ngModel]="notifyWechatViaTermexo()"
+                        aria-label="启用微信通知" [ngModel]="notifyWechatViaTermexo()"
                         (ngModelChange)="notifyWechatViaTermexo.set($event)"
                       />
                       <span class="switch-track"></span>
@@ -1946,7 +2049,7 @@
                   <button
                     type="button"
                     class="event-pill tone-success"
-                    [class.active]="notifyOnCompleted()"
+                    [class.active]="notifyOnCompleted()" [attr.aria-pressed]="notifyOnCompleted()"
                     (click)="notifyOnCompleted.set(!notifyOnCompleted())"
                   >
                     <span class="event-check">
@@ -1960,7 +2063,7 @@
                   <button
                     type="button"
                     class="event-pill tone-danger"
-                    [class.active]="notifyOnFailed()"
+                    [class.active]="notifyOnFailed()" [attr.aria-pressed]="notifyOnFailed()"
                     (click)="notifyOnFailed.set(!notifyOnFailed())"
                   >
                     <span class="event-check">
@@ -1974,7 +2077,7 @@
                   <button
                     type="button"
                     class="event-pill tone-warn"
-                    [class.active]="notifyOnApproval()"
+                    [class.active]="notifyOnApproval()" [attr.aria-pressed]="notifyOnApproval()"
                     (click)="notifyOnApproval.set(!notifyOnApproval())"
                   >
                     <span class="event-check">
@@ -1988,7 +2091,7 @@
                   <button
                     type="button"
                     class="event-pill tone-info"
-                    [class.active]="notifyOnSlotUnhealthy()"
+                    [class.active]="notifyOnSlotUnhealthy()" [attr.aria-pressed]="notifyOnSlotUnhealthy()"
                     (click)="notifyOnSlotUnhealthy.set(!notifyOnSlotUnhealthy())"
                   >
                     <span class="event-check">
@@ -2002,7 +2105,7 @@
               </div>
 
               @if (notifyTestFeedback()) {
-                <div class="notify-feedback">{{ notifyTestFeedback() }}</div>
+                <div class="notify-feedback" [class.failed]="notifyFailed()" role="status">{{ notifyTestFeedback() }}</div>
               }
             </section>
 
@@ -2010,10 +2113,15 @@
             <section class="panel-card">
               <div class="panel-head">
                 <h3>执行账本明细</h3>
-                <span class="panel-sub tabular-nums">最近 {{ backend.executionRecords().length }} 条终态执行记录</span>
+                <div class="search-tools">
+                  <span class="section-meta tabular-nums">{{ filteredRecords().length }} / {{ backend.executionRecords().length }}</span>
+                  <fleet-search label="搜索任务、模型、节点或状态" [(query)]="ledgerQuery" />
+                </div>
               </div>
               @if (backend.executionRecords().length === 0) {
                 <div class="panel-empty">尚无历史执行记录</div>
+              } @else if (!filteredRecords().length) {
+                <div class="panel-empty">没有匹配的执行记录 <button class="inline-action-link" (click)="ledgerQuery.set('')">清除搜索</button></div>
               } @else {
                 <div class="ledger-table-wrap">
                   <table class="ledger-table">
@@ -2028,10 +2136,14 @@
                       </tr>
                     </thead>
                     <tbody>
-                      @for (rec of backend.executionRecords(); track rec.id) {
+                      @for (rec of filteredRecords(); track rec.id) {
                         <tr>
                           <td>
-                            <div class="ledger-task-title">{{ rec.taskTitle }}</div>
+                            @if (missionsById().has(rec.missionId)) {
+                              <button type="button" class="ledger-task-title" (click)="locateMission(rec.missionId)" [title]="'查看流水线 · ' + rec.taskTitle">{{ rec.taskTitle }}</button>
+                            } @else {
+                              <div class="ledger-task-title" [title]="rec.taskTitle">{{ rec.taskTitle }}</div>
+                            }
                             @if (rec.escalated) {
                               <span class="mini-chip cross mt-1">容灾升档 ×{{ rec.retryCount }}</span>
                             }
@@ -2061,20 +2173,21 @@
             </section>
           }
         }
+        }
       </div>
     </main>
   </div>
 
   <!-- ==================== MODAL: CONNECT / EDIT TERMEXO NODE ==================== -->
   @if (nodeModalOpen()) {
-    <div class="fleet-modal-backdrop" (click)="nodeModalOpen.set(false)">
-      <div class="modal-panel" (click)="$event.stopPropagation()">
+    <div class="fleet-modal-backdrop" (click)="closeNodeModal()">
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-heading" (click)="$event.stopPropagation()">
         <div class="modal-head">
           <div>
-            <h2>{{ editingNodeId() ? '编辑 Termexo 节点' : '连接 Termexo 节点' }}</h2>
-            <p>支持本机、局域网/VPN 或 Relay 隧道，Access Token 仅存入本机系统钥匙串。</p>
+            <h2 id="modal-heading">{{ editingNodeId() ? '编辑 Termexo 节点' : '连接 Termexo 节点' }}</h2>
+            <p>{{ backend.desktop ? 'Access Token 仅保存到本机系统钥匙串。' : '预览模式仅模拟连通性，请勿填写真实凭据。' }}</p>
           </div>
-          <button type="button" class="icon-ghost-btn" (click)="nodeModalOpen.set(false)" aria-label="关闭弹窗">
+          <button type="button" class="icon-ghost-btn" (click)="closeNodeModal()" aria-label="关闭弹窗">
             <fleet-icon name="close" [size]="15" />
           </button>
         </div>
@@ -2135,7 +2248,7 @@
             <select
               class="select select-sm"
               [ngModel]="nodeTransport()"
-              (ngModelChange)="nodeTransport.set($event)"
+              (ngModelChange)="nodeTransport.set($event); resetProbe()"
             >
               <option value="local">本机直连 (Local MCP)</option>
               <option value="lan">局域网 / VPN</option>
@@ -2150,7 +2263,7 @@
             type="text"
             class="input input-sm font-mono"
             [ngModel]="nodeEndpoint()"
-            (ngModelChange)="nodeEndpoint.set($event)"
+            (ngModelChange)="nodeEndpoint.set($event); resetProbe()"
           />
         </label>
 
@@ -2160,9 +2273,9 @@
             <input
               [type]="nodeTokenVisible() ? 'text' : 'password'"
               class="input input-sm font-mono w-full pr-9"
-              placeholder="从 Termexo「设置 → AI 操控（MCP）」复制"
+              autocomplete="off" [placeholder]="reuseNodeToken() ? '留空沿用已保存的 Token' : backend.desktop ? '从 Termexo「设置 → AI 操控（MCP）」复制' : '预览模式可留空'"
               [ngModel]="nodeToken()"
-              (ngModelChange)="nodeToken.set($event)"
+              (ngModelChange)="nodeToken.set($event); resetProbe()"
             />
             <button
               type="button"
@@ -2204,7 +2317,7 @@
             <input
               type="checkbox"
               [ngModel]="nodeAllowInsecureTls()"
-              (ngModelChange)="nodeAllowInsecureTls.set($event)"
+              (ngModelChange)="nodeAllowInsecureTls.set($event); resetProbe()"
             />
             <span class="switch-track"></span>
             <span class="switch-label text-xs">允许自签名 HTTPS 证书（仅限局域网 / Tailscale / 内网反代）</span>
@@ -2216,7 +2329,7 @@
             @if (probe.reachable) {
               <div class="font-semibold text-xs flex items-center gap-1.5">
                 <fleet-icon name="check" [size]="13" />
-                <span>连通成功 · 延迟 {{ probe.latencyMs }} ms · {{ probe.workspaceCount }} 工作区 / {{ probe.terminalCount }} 终端</span>
+                <span>{{ backend.desktop ? '连通成功' : '模拟连通成功' }} · 延迟 {{ probe.latencyMs }} ms · {{ probe.workspaceCount }} 工作区 / {{ probe.terminalCount }} 终端</span>
               </div>
               <div class="flex flex-wrap gap-1.5 mt-1.5">
                 <span class="mini-chip" [class.st-completed]="probe.supportsAccountRouting">
@@ -2234,28 +2347,28 @@
         }
 
         @if (nodeConnectError()) {
-          <div class="probe-banner fail mb-3" role="alert">连接失败：{{ nodeConnectError() }}</div>
+          <div class="probe-banner fail mb-3" role="alert">{{ nodeConnectError() }}</div>
         }
 
         <div class="modal-footer">
           <button
             type="button"
             class="btn btn-sm btn-outline"
-            [disabled]="nodeProbing()"
+            [disabled]="nodeProbing() || backend.busy()"
             (click)="testNodeConnection()"
           >
             <fleet-icon name="activity" [size]="13" [class.spin]="nodeProbing()" />
             <span>{{ nodeProbing() ? '探测中...' : '测试连通性' }}</span>
           </button>
           <div class="flex gap-2">
-            <button type="button" class="btn btn-sm btn-ghost" (click)="nodeModalOpen.set(false)">取消</button>
+            <button type="button" class="btn btn-sm btn-ghost" (click)="closeNodeModal()">取消</button>
             <button
               type="button"
               class="btn btn-sm btn-primary"
-              [disabled]="backend.busy()"
+              [disabled]="backend.busy() || nodeProbing()"
               (click)="connectNode()"
             >
-              保存并连接
+              {{ backend.busy() ? '连接中…' : '保存并连接' }}
             </button>
           </div>
         </div>
@@ -2265,14 +2378,14 @@
 
   <!-- ==================== MODAL: REVERSE MCP CONFIG ==================== -->
   @if (mcpDrawerOpen()) {
-    <div class="fleet-modal-backdrop" (click)="mcpDrawerOpen.set(false)">
-      <div class="modal-panel" (click)="$event.stopPropagation()">
+    <div class="fleet-modal-backdrop" (click)="closeMcpDrawer()">
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-heading" (click)="$event.stopPropagation()">
         <div class="modal-head">
           <div>
-            <h2>反向 MCP 接入配置</h2>
+            <h2 id="modal-heading">反向 MCP 接入配置</h2>
             <p>在 Termexo 打开「设置 → MCP Profile」，新建名为 Termexo Fleet 的配置并粘贴 JSON，解锁自动子 Agent 与 Planner DAG。</p>
           </div>
-          <button type="button" class="icon-ghost-btn" (click)="mcpDrawerOpen.set(false)" aria-label="关闭弹窗">
+          <button type="button" class="icon-ghost-btn" (click)="closeMcpDrawer()" aria-label="关闭弹窗">
             <fleet-icon name="close" [size]="15" />
           </button>
         </div>
@@ -2307,7 +2420,7 @@
               class="input input-sm font-mono w-full"
               placeholder="https://fleet.example.net/mcp"
               [ngModel]="mcpRemoteUrl()"
-              (ngModelChange)="mcpRemoteUrl.set($event)"
+              [disabled]="mcpRemoteSaving()" (ngModelChange)="mcpRemoteUrl.set($event); mcpRemoteError.set('')"
             />
           </label>
           @if (mcpRemoteError()) {
@@ -2315,8 +2428,14 @@
           }
         }
 
-        @if (!mcpRemote() || backend.overview().mcpRemoteUrl) {
-          <pre class="mcp-code mb-4">{{ backend.buildTermexoMcpProfileSnippet(mcpRemote()) }}</pre>
+        @if (!backend.overview().mcpServerRunning) {
+          <div class="probe-banner fail mb-3" role="alert">反向 MCP 未就绪，请检查监听端口后重启 Fleet。</div>
+        } @else if (!mcpRemote() || backend.overview().mcpRemoteUrl) {
+          <p class="mcp-remote-hint mb-3">
+            复制的 JSON 包含完整凭据。
+            <button class="inline-action-link" (click)="mcpVisible.set(!mcpVisible())">{{ mcpVisible() ? '隐藏 Token' : '显示 Token' }}</button>
+          </p>
+          <pre class="mcp-code mb-4">{{ backend.buildTermexoMcpProfileSnippet(mcpRemote(), !mcpVisible()) }}</pre>
         }
 
         <div class="modal-footer justify-end">
@@ -2333,7 +2452,7 @@
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            [disabled]="mcpRemote() && (!backend.overview().mcpRemoteUrl || mcpRemoteUrl().trim() !== backend.overview().mcpRemoteUrl)"
+            [disabled]="!backend.overview().mcpServerRunning || mcpRemote() && (!backend.overview().mcpRemoteUrl || mcpRemoteUrl().trim() !== backend.overview().mcpRemoteUrl)"
             (click)="copyFleetMcpConfig(mcpRemote())"
           >
             <fleet-icon [name]="isCopied(mcpRemote() ? 'mcp-remote' : 'mcp-local') ? 'check' : 'copy'" [size]="13" />
@@ -2346,8 +2465,9 @@
 
   <!-- ==================== SLIDE-OVER LIVE TERMINAL DRAWER ==================== -->
   @if (terminalDrawer(); as drawer) {
+    @let key = terminalKey(drawer.nodeId, drawer.terminalId);
     <div class="drawer-backdrop" (click)="closeTerminalDrawer()">
-      <aside class="terminal-drawer" (click)="$event.stopPropagation()">
+      <aside class="terminal-drawer" role="dialog" aria-modal="true" aria-label="实时终端" (click)="$event.stopPropagation()">
         <div class="drawer-head">
           <div class="min-w-0 flex-1">
             <div class="drawer-meta-row">
@@ -2387,7 +2507,7 @@
             <button
               type="button"
               class="btn btn-xs btn-ghost"
-              (click)="copyTerminalOutput()"
+              [disabled]="!drawer.text" (click)="copyTerminalOutput()"
               title="复制终端内容"
             >
               <fleet-icon [name]="isCopied('terminal-out') ? 'check' : 'copy'" [size]="12" />
@@ -2407,12 +2527,25 @@
           </div>
         </div>
 
-        <pre #terminalOutputEl class="terminal-output">{{ drawer.text }}</pre>
+        @if (drawer.error) {
+          <div class="banner banner-error" role="alert">
+            <span class="flex-1">读取失败 · {{ drawer.error }}</span>
+            <button class="btn btn-xs btn-outline" [disabled]="drawer.loading" (click)="refreshTerminalDrawer()">重试</button>
+          </div>
+        }
+        <pre #terminalOutputEl tabindex="0" class="terminal-output" (scroll)="onOutputScroll()">{{ drawer.text || (drawer.loading ? '正在读取终端输出…' : '暂无终端输出') }}</pre>
+        <div class="terminal-update">
+          <span>{{ drawer.loading ? '更新中…' : drawer.updatedAtMs ? '上次更新 ' + (drawer.updatedAtMs | date:'HH:mm:ss') : '等待同步' }}</span>
+          @if (scrolledBack()) {
+            <button class="inline-action-link" (click)="scrollTerminalToBottom()">回到最新输出 ↓</button>
+          }
+        </div>
+        @if (sendErrors()[key]) { <div class="node-error" role="alert">{{ sendErrors()[key] }}</div> }
 
         <div class="drawer-reply-bar">
           <div class="quick-reply-row">
             @for (qr of quickReplies; track qr.label) {
-              <button type="button" class="quick-chip" (click)="sendDrawerReply(qr.text)">
+              <button type="button" class="quick-chip" [disabled]="sending()[key]" (click)="sendReply(drawer.nodeId, drawer.terminalId, qr.text)">
                 {{ qr.label }}
               </button>
             }
@@ -2422,14 +2555,14 @@
             <input
               type="text"
               class="drawer-term-input"
-              placeholder="直接向此 Termexo 真实终端发送指令并回车..."
-              [ngModel]="drawerReplyDraft()"
-              (ngModelChange)="drawerReplyDraft.set($event)"
-              (keydown.enter)="sendDrawerReply()"
+              aria-label="终端回复" [placeholder]="backend.desktop ? '输入指令，按 Enter 发送到终端' : '模拟回复，不会写入真实终端'"
+              [ngModel]="replyDrafts()[key] || ''"
+              (ngModelChange)="updateReplyDraft(key, $event)"
+              (keydown)="replyKeydown($event, drawer.nodeId, drawer.terminalId)"
             />
-            <button type="button" class="btn btn-sm btn-primary" (click)="sendDrawerReply()">
+            <button type="button" class="btn btn-sm btn-primary" [disabled]="sending()[key] || !replyDrafts()[key]?.trim()" (click)="sendReply(drawer.nodeId, drawer.terminalId)">
               <fleet-icon name="send" [size]="12" />
-              <span>发送</span>
+              <span>{{ sending()[key] ? '发送中…' : '发送' }}</span>
             </button>
           </div>
         </div>
@@ -2439,30 +2572,31 @@
 
   <!-- ==================== GLOBAL COMMAND PALETTE (CTRL+K) ==================== -->
   @if (commandPaletteOpen()) {
-    <div class="fleet-modal-backdrop palette-backdrop" (click)="commandPaletteOpen.set(false)">
-      <div class="cmd-palette" (click)="$event.stopPropagation()">
+    <div class="fleet-modal-backdrop palette-backdrop" (click)="closePalette()">
+      <div class="cmd-palette" role="dialog" aria-modal="true" aria-label="全局命令" (click)="$event.stopPropagation()">
         <div class="cmd-search-row">
           <fleet-icon name="search" [size]="16" />
           <input
-            #cmdSearchInput
+            role="combobox" aria-expanded="true" aria-controls="command-list"
+            [attr.aria-activedescendant]="filteredCommands().length ? 'cmd-' + commandSelectedIndex() : null"
             type="text"
             class="cmd-search-input"
-            placeholder="搜索视图、实时终端或快捷指令（如：节点、账本、终端、同步）..."
+            placeholder="搜索任务、终端、页面或指令…"
             [ngModel]="commandQuery()"
             (ngModelChange)="updateCommandQuery($event)"
             (keydown)="handlePaletteKeydown($event)"
           />
           <kbd class="kbd-chip">ESC</kbd>
         </div>
-        <div class="cmd-list" role="listbox">
+        <div class="cmd-list" id="command-list" role="listbox">
           @for (item of filteredCommands(); track item.id; let i = $index) {
             <button
               type="button"
-              role="option"
+              role="option" [id]="'cmd-' + i"
               class="cmd-item"
               [class.selected]="i === commandSelectedIndex()"
               [attr.aria-selected]="i === commandSelectedIndex()"
-              (mouseenter)="commandSelectedIndex.set(i)"
+              (mousemove)="commandSelectedIndex.set(i)"
               (click)="runCommandAction(item)"
             >
               <span class="cmd-item-icon">
@@ -2492,7 +2626,7 @@
 
   <!-- ==================== FLOATING GLASS TOAST ==================== -->
   @if (toast(); as t) {
-    <div class="floating-toast" [class]="'floating-toast tone-' + t.tone" role="status">
+    <div class="floating-toast" [class.above-input]="!!terminalDrawer()" [class]="'floating-toast tone-' + t.tone" role="status">
       <span class="toast-icon">
         <fleet-icon [name]="t.tone === 'error' ? 'alert' : t.tone === 'info' ? 'sparkles' : 'check'" [size]="13" />
       </span>

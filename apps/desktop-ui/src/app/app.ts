@@ -23,6 +23,7 @@ import type {
   DifficultyTier,
   ExecutionMode,
   FleetNode,
+  Mission,
   MissionTask,
   NodeProbeResult,
   NotificationSettings,
@@ -30,7 +31,9 @@ import type {
   TransportType,
   WorkflowTemplate,
 } from './core/models/fleet.models';
-import { computeDagStages, FleetBackendService } from './core/services/fleet-backend.service';
+import { FleetSearchComponent } from './shared/fleet-search.component';
+import { estimateTier, rankSlots } from './core/services/route-preview';
+import { computeDagStages, errorText, FleetBackendService } from './core/services/fleet-backend.service';
 import { FleetIconComponent } from './shared/fleet-icon.component';
 
 type FleetTab = 'missions' | 'tree' | 'routing' | 'inbox' | 'nodes' | 'analytics';
@@ -79,6 +82,7 @@ interface TerminalDrawerState {
   text: string;
   loading: boolean;
   updatedAtMs: number;
+  error: string;
 }
 
 interface CommandAction {
@@ -89,6 +93,25 @@ interface CommandAction {
   icon: string;
   shortcut?: string;
   run: () => void;
+}
+
+function matches(query: string, ...fields: (string | null | undefined)[]): boolean {
+  if (!query.trim()) return true;
+  const text = fields.join(' ').toLowerCase();
+  return query.trim().toLowerCase().split(/\s+/).every(word => text.includes(word));
+}
+
+function parseTags(raw: string): string[] {
+  return [...new Set(raw.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))];
+}
+
+function isHttpUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw.trim());
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
 }
 
 const MISSION_PRESETS: MissionPreset[] = [
@@ -207,19 +230,36 @@ const VIEW_META: Record<FleetTab, { title: string; subtitle: string; icon: strin
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, FormsModule, FleetIconComponent],
+  imports: [CommonModule, FormsModule, FleetIconComponent, FleetSearchComponent],
   templateUrl: './app.html',
   styleUrl: './app.scss',
 })
 export class App implements OnInit, OnDestroy {
   protected readonly backend = inject(FleetBackendService);
 
-  protected readonly cmdSearchInput = viewChild<ElementRef<HTMLInputElement>>('cmdSearchInput');
   protected readonly terminalOutputEl = viewChild<ElementRef<HTMLPreElement>>('terminalOutputEl');
 
   protected readonly activeTab = signal<FleetTab>('missions');
   protected readonly windowMaximized = signal(false);
-  protected readonly sidebarCollapsed = signal(false);
+  private readonly narrowWindow = signal(window.innerWidth < 1100);
+  private readonly sidebarPreference = signal<boolean | null>(null);
+  protected readonly sidebarCollapsed = computed(() => this.sidebarPreference() ?? this.narrowWindow());
+  protected readonly expandedWorkspaces = signal<Record<string, boolean>>({});
+  protected readonly dialogOpen = computed(() =>
+    this.commandPaletteOpen() || this.nodeModalOpen() || this.mcpDrawerOpen() || !!this.terminalDrawer());
+  protected readonly missionQuery = signal('');
+  protected readonly treeQuery = signal('');
+  protected readonly inboxQuery = signal('');
+  protected readonly ledgerQuery = signal('');
+  protected readonly slotQuery = signal('');
+  protected readonly nodeQuery = signal('');
+  protected readonly stopConfirmId = signal('');
+  protected readonly syncing = signal(false);
+  protected readonly launching = signal(false);
+  protected readonly savingSlot = signal('');
+  protected readonly previousPrompt = signal<{
+    title: string; goal: string; workflow: WorkflowTemplate; difficulty: 'auto' | DifficultyTier; mode: ExecutionMode;
+  } | null>(null);
   protected readonly composerCollapsed = signal(false);
   protected readonly collapsedMissions = signal<Record<string, boolean>>({});
   protected readonly slotNodeFilter = signal<string>('all');
@@ -230,7 +270,12 @@ export class App implements OnInit, OnDestroy {
   protected readonly copiedKey = signal<string | null>(null);
 
   protected readonly terminalDrawer = signal<TerminalDrawerState | null>(null);
-  protected readonly drawerReplyDraft = signal('');
+  protected readonly sending = signal<Record<string, boolean>>({});
+  protected readonly sendErrors = signal<Record<string, string>>({});
+  protected readonly scrolledBack = signal(false);
+  private drawerSession = 0;
+  private probeSequence = 0;
+  private returnFocus: HTMLElement | null = null;
   protected readonly drawerAutoRefresh = signal(false);
 
   protected readonly advancedComposerOpen = signal(false);
@@ -272,6 +317,7 @@ export class App implements OnInit, OnDestroy {
   protected readonly nodeConnectError = signal('');
 
   // Notification settings form
+  private notificationFormReady = false;
   protected readonly notifyWebhookEnabled = signal(false);
   protected readonly notifyWebhookUrl = signal('');
   protected readonly notifyWechatViaTermexo = signal(false);
@@ -280,6 +326,21 @@ export class App implements OnInit, OnDestroy {
   protected readonly notifyOnApproval = signal(true);
   protected readonly notifyOnSlotUnhealthy = signal(true);
   protected readonly notifyTestFeedback = signal<string | null>(null);
+  protected readonly notifyFailed = signal(false);
+  protected readonly notificationDraft = computed<NotificationSettings>(() => ({
+    webhookEnabled: this.notifyWebhookEnabled(),
+    webhookUrl: this.notifyWebhookUrl().trim(),
+    wechatViaTermexo: this.notifyWechatViaTermexo(),
+    notifyOnCompleted: this.notifyOnCompleted(),
+    notifyOnFailed: this.notifyOnFailed(),
+    notifyOnApproval: this.notifyOnApproval(),
+    notifyOnSlotUnhealthy: this.notifyOnSlotUnhealthy(),
+  }));
+  protected readonly notificationDirty = computed(() => {
+    const saved = this.backend.notificationSettings();
+    const draft = this.notificationDraft();
+    return (Object.keys(saved) as (keyof NotificationSettings)[]).some(key => saved[key] !== draft[key]);
+  });
 
   // Create Mission form
   protected readonly missionTitle = signal('');
@@ -317,7 +378,8 @@ export class App implements OnInit, OnDestroy {
 
   protected readonly resolvedNodeId = computed(() => {
     const nodes = this.backend.nodes();
-    return nodes.find((node) => node.id === this.selectedNodeId())?.id ?? nodes[0]?.id ?? '';
+    // Never silently retarget an explicit selection after it disappears.
+    return this.selectedNodeId() || nodes.find(n => n.status === 'online')?.id || nodes[0]?.id || '';
   });
 
   protected readonly activeNodeSnapshot = computed(
@@ -326,11 +388,7 @@ export class App implements OnInit, OnDestroy {
 
   protected readonly resolvedWorkspaceId = computed(() => {
     const workspaces = this.activeNodeSnapshot()?.workspaces ?? [];
-    return (
-      workspaces.find((workspace) => workspace.id === this.selectedWorkspaceId())?.id ??
-      workspaces[0]?.id ??
-      ''
-    );
+    return this.selectedWorkspaceId() || workspaces[0]?.id || '';
   });
 
   protected readonly selectedWorkspaceMeta = computed(() => {
@@ -370,6 +428,7 @@ export class App implements OnInit, OnDestroy {
         .tasks()
         .filter(
           (t) =>
+            t.status === 'queued' ||
             t.status === 'running' ||
             t.status === 'waiting_input' ||
             t.status === 'waiting_approval',
@@ -377,13 +436,34 @@ export class App implements OnInit, OnDestroy {
   );
 
   protected readonly needsOnboarding = computed(
-    () => this.backend.desktop && this.onlineNodeCount() === 0,
+    () => this.backend.ready() && !this.backend.nodes().length && this.activeTab() === 'missions',
   );
 
+  protected readonly mcpVisible = signal(false);
+  protected readonly nodeNames = computed(() => new Map(this.backend.nodes().map(n => [n.id, n.name])));
+  protected readonly missionsById = computed(() => new Map(this.backend.missions().map(m => [m.id, m])));
+  protected readonly tasksById = computed(() => new Map(this.backend.tasks().map(t => [t.id, t])));
+
+  protected readonly missionGroups = computed(() => {
+    const byMission = new Map<string, MissionTask[]>();
+    for (const task of this.backend.tasks()) {
+      const list = byMission.get(task.missionId) ?? [];
+      list.push(task);
+      byMission.set(task.missionId, list);
+    }
+    return this.backend.missions().map(mission => {
+      const tasks = byMission.get(mission.id) ?? [];
+      const search = [
+        mission.title, mission.id, mission.goalPrompt, mission.nodeId, mission.workspaceName, this.nodeNames().get(mission.nodeId),
+        ...tasks.flatMap(t => [t.title, t.id, t.worktreeBranch, t.assignedNodeId, this.nodeNames().get(t.assignedNodeId ?? ''),
+          t.assignedAgentType, t.assignedModelName, this.statusLabel(t.status)]),
+      ].join(' ').toLowerCase();
+      return { mission, tasks, search };
+    });
+  });
+
   protected readonly missionsWithDag = computed(() => {
-    const tasks = this.backend.tasks();
-    return this.backend.missions().map((mission) => {
-      const missionTasks = tasks.filter((t) => t.missionId === mission.id);
+    return this.missionGroups().map(({ mission, tasks: missionTasks, search }) => {
       const completed = missionTasks.filter((t) => t.status === 'completed').length;
       const running = missionTasks.filter((t) => t.status === 'running').length;
       const waiting = missionTasks.filter(
@@ -394,6 +474,8 @@ export class App implements OnInit, OnDestroy {
         : 0;
       return {
         mission,
+        search,
+        readyCount: missionTasks.filter(t => t.status === 'pending' && this.dependenciesCompleted(t, missionTasks)).length,
         stages: computeDagStages(missionTasks),
         tasks: missionTasks,
         completedCount: completed,
@@ -404,8 +486,11 @@ export class App implements OnInit, OnDestroy {
     });
   });
 
+  protected readonly matchedMissions = computed(() =>
+    this.missionsWithDag().filter(g => matches(this.missionQuery(), g.search)));
+
   protected readonly missionStatusCounts = computed(() => {
-    const list = this.missionsWithDag();
+    const list = this.matchedMissions();
     return {
       all: list.length,
       active: list.filter((g) => g.mission.status === 'running' || g.mission.status === 'draft').length,
@@ -417,7 +502,7 @@ export class App implements OnInit, OnDestroy {
 
   protected readonly filteredMissionsWithDag = computed(() => {
     const filter = this.missionFilter();
-    const list = this.missionsWithDag();
+    const list = this.matchedMissions();
     if (filter === 'all') return list;
     if (filter === 'active') {
       return list.filter((g) => g.mission.status === 'running' || g.mission.status === 'draft');
@@ -425,42 +510,59 @@ export class App implements OnInit, OnDestroy {
     return list.filter((g) => g.mission.status === filter);
   });
 
-  protected readonly filteredSlots = computed(() => {
-    const nodeFilter = this.slotNodeFilter();
-    const slots = this.backend.slots();
-    if (nodeFilter === 'all') return slots;
-    return slots.filter((s) => s.nodeId === nodeFilter);
-  });
+  protected readonly filteredNodes = computed(() => this.backend.nodes().filter(n =>
+    matches(this.nodeQuery(), n.name, n.endpoint, ...n.tags, n.id,
+      ...(this.backend.snapshots()[n.id]?.workspaces.map(ws => ws.name) ?? []))));
 
-  /** Live routing forecast shown inside the mission composer before dispatch. */
+  protected readonly filteredInbox = computed(() => this.backend.attention().filter(item =>
+    matches(this.inboxQuery(), item.title, item.nodeName, item.detail, this.attentionKindLabel(item.kind))));
+
+  protected readonly filteredRecords = computed(() => this.backend.executionRecords().filter(item =>
+    matches(this.ledgerQuery(), item.taskTitle, item.modelName, item.difficulty, item.nodeId,
+      this.nodeNames().get(item.nodeId), this.statusLabel(item.status), item.escalated ? '升档' : '')));
+
+  protected readonly filteredSlots = computed(() => this.backend.slots().filter(slot =>
+    (this.slotNodeFilter() === 'all' || slot.nodeId === this.slotNodeFilter()) &&
+    matches(this.slotQuery(), slot.label, slot.modelName, slot.modelFamily, slot.agentType, this.nodeNames().get(slot.nodeId))));
+
   protected readonly composerRoutePreview = computed(() => {
     const chosen = this.selectedDifficulty();
-    const combined = `${this.missionTitle()} ${this.missionGoal()}`.trim().toLowerCase();
-    let tier: DifficultyTier;
-    let reason: string;
-    if (chosen !== 'auto') {
-      tier = chosen;
-      reason = `已锁定 ${tier} 档位`;
-    } else if (/(review|audit|security|审查|评审|安全|交叉验证)/.test(combined)) {
-      tier = 'L4';
-      reason = '语义命中安全/审查，自动升档 L4';
-    } else if (
-      /(architect|refactor|concurrency|deadlock|migration|performance|架构|重构|并发|死锁|性能|底层)/.test(
-        combined,
-      ) ||
-      combined.length > 180
-    ) {
-      tier = 'L3';
-      reason = '复杂架构/并发特征，自动匹配 L3';
-    } else if (/(typo|readme|comment|format|lint|文案|注释|格式化|查看|列出|文档)/.test(combined)) {
-      tier = 'L1';
-      reason = '轻量改动特征，自动省钱匹配 L1';
-    } else {
-      tier = 'L2';
-      reason = '标准研发任务，自动匹配 L2 均衡档';
-    }
-    const winner = this.pickSimulatedSlot(tier, this.selectedRoutingMode());
+    const planner = this.selectedWorkflow() === 'planner_dag';
+    const tier = planner ? 'L3' : chosen === 'auto'
+      ? estimateTier(this.missionTitle().trim(), this.missionGoal().trim()) : chosen;
+    const winner = rankSlots(this.backend.overview(), tier, this.selectedRoutingMode(), {
+      nodeId: this.resolvedNodeId(), workspaceId: this.resolvedWorkspaceId(),
+      executionMode: this.selectedExecutionMode(), preferredAgent: this.selectedAgent() || null,
+      requiredNodeTags: parseTags(this.requiredTagsInput()),
+    })[0];
+    const reason = planner ? '规划官固定使用 L3' : chosen !== 'auto' ? '手动指定' : '自动评估';
     return { tier, reason, winner, costUnits: this.tierCostUnits(tier) };
+  });
+
+  protected readonly plannerIssue = computed(() => {
+    const winner = this.composerRoutePreview().winner;
+    if (this.selectedWorkflow() !== 'planner_dag' || !winner) return '';
+    if (!['claude', 'codex', 'opencode'].includes(winner.agentType)) return '规划官需要 Claude Code、Codex CLI 或 OpenCode';
+    const profiles = this.backend.snapshots()[winner.nodeId]?.settings.mcpProfiles ?? [];
+    const selected = this.availableMcpProfiles().find(p => p.id === this.selectedMcpProfileId());
+    if (selected && (winner.nodeId === this.resolvedNodeId() ||
+      profiles.filter(p => p.name === selected.name).length === 1)) return '';
+    return profiles.filter(p => p.name.toLowerCase() === 'termexo fleet').length === 1
+      ? '' : '请在候选节点配置 Termexo Fleet MCP Profile';
+  });
+
+  protected readonly launchIssue = computed(() => {
+    if (!this.backend.nodes().length) return '连接 Termexo 后即可下发任务';
+    if (!this.backend.nodes().some(node => node.id === this.resolvedNodeId())) return '原节点已移除，请重新选择节点';
+    if (!this.selectedWorkspaceMeta()) return '没有可用的目标工作区，请重新选择或同步节点';
+    const valid = (value: number, min: number, max: number) => Number.isInteger(value) && value >= min && value <= max;
+    if (!valid(this.maxDepth(), 0, 4) || !valid(this.maxConcurrency(), 1, 16) || !valid(this.maxSubagents(), 1, 48)) {
+      return '请检查护栏设置，深度 0–4、并发 1–16、总派生 1–48，均为整数';
+    }
+    if (this.selectedMcpProfileId() && !this.availableMcpProfiles().some(p => p.id === this.selectedMcpProfileId())) {
+      return '原 MCP Profile 已失效，请在护栏中重新选择';
+    }
+    return '';
   });
 
   protected readonly filteredCommands = computed<CommandAction[]>(() => {
@@ -473,7 +575,7 @@ export class App implements OnInit, OnDestroy {
         group: '导航视图',
         icon: 'workflow',
         shortcut: 'Alt 1',
-        run: () => this.activeTab.set('missions'),
+        run: () => this.navigate('missions'),
       },
       {
         id: 'go-tree',
@@ -482,7 +584,7 @@ export class App implements OnInit, OnDestroy {
         group: '导航视图',
         icon: 'tree',
         shortcut: 'Alt 2',
-        run: () => this.activeTab.set('tree'),
+        run: () => this.navigate('tree'),
       },
       {
         id: 'go-inbox',
@@ -491,7 +593,7 @@ export class App implements OnInit, OnDestroy {
         group: '导航视图',
         icon: 'inbox',
         shortcut: 'Alt 3',
-        run: () => this.activeTab.set('inbox'),
+        run: () => this.navigate('inbox'),
       },
       {
         id: 'go-routing',
@@ -500,7 +602,7 @@ export class App implements OnInit, OnDestroy {
         group: '导航视图',
         icon: 'route',
         shortcut: 'Alt 4',
-        run: () => this.activeTab.set('routing'),
+        run: () => this.navigate('routing'),
       },
       {
         id: 'go-nodes',
@@ -509,7 +611,7 @@ export class App implements OnInit, OnDestroy {
         group: '导航视图',
         icon: 'radar',
         shortcut: 'Alt 5',
-        run: () => this.activeTab.set('nodes'),
+        run: () => this.navigate('nodes'),
       },
       {
         id: 'go-analytics',
@@ -518,7 +620,7 @@ export class App implements OnInit, OnDestroy {
         group: '导航视图',
         icon: 'chart',
         shortcut: 'Alt 6',
-        run: () => this.openAnalyticsTab(),
+        run: () => this.navigate('analytics'),
       },
       {
         id: 'act-connect',
@@ -555,41 +657,46 @@ export class App implements OnInit, OnDestroy {
       },
     ];
 
-    const liveTerminalActions: CommandAction[] = this.backend
-      .tasks()
-      .filter((t) => Boolean(t.assignedNodeId && t.termexoTerminalId))
-      .slice(0, 6)
-      .map((task) => ({
-        id: `term-${task.id}`,
-        title: `查看终端 · ${task.title}`,
-        hint: `${task.assignedNodeId} · ${task.assignedModelName || task.assignedAgentType || 'Agent'} (${this.statusLabel(task.status)})`,
-        group: '实时终端',
-        icon: 'terminal',
-        run: () => void this.inspectTerminal(task),
-      }));
-
+    const terminals = this.backend.tasks().filter(t => t.assignedNodeId && t.termexoTerminalId);
+    const liveTerminalActions: CommandAction[] = (q ? terminals : terminals.slice(0, 6)).map(task => ({
+      id: 'term-' + task.id,
+      title: '查看终端 · ' + task.title,
+      hint: [this.nodeNames().get(task.assignedNodeId!), task.assignedModelName || task.assignedAgentType, this.statusLabel(task.status)].join(' · '),
+      group: '实时终端',
+      icon: 'terminal',
+      run: () => void this.inspectTerminal(task),
+    }));
     const combined = [...base, ...liveTerminalActions];
     if (!q) return combined;
-    return combined.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        item.hint.toLowerCase().includes(q) ||
-        item.group.toLowerCase().includes(q),
-    );
+    const results = combined.filter(item => matches(q, item.title, item.hint, item.group));
+    for (const { mission, search } of this.missionGroups()) {
+      if (matches(q, search)) results.push({
+        id: 'mission-' + mission.id, title: mission.title, icon: 'workflow', group: '任务流水线',
+        hint: this.statusLabel(mission.status) + ' · ' + mission.id,
+        run: () => this.locateMission(mission.id),
+      });
+    }
+    return results;
   });
 
   protected readonly taskTreeByMission = computed(() => {
-    const tasks = this.backend.tasks();
-    return this.backend.missions().map((mission) => {
-      const missionTasks = tasks.filter((t) => t.missionId === mission.id);
+    return this.missionGroups().filter(g => matches(this.treeQuery(), g.search)).map(({ mission, tasks: missionTasks }) => {
       const ordered: MissionTask[] = [];
-      const visit = (parentId: string | null) => {
-        for (const item of missionTasks.filter((t) => t.parentTaskId === parentId)) {
-          ordered.push(item);
-          visit(item.id);
-        }
+      const children = new Map<string | null, MissionTask[]>();
+      for (const task of missionTasks) {
+        const list = children.get(task.parentTaskId) ?? [];
+        list.push(task);
+        children.set(task.parentTaskId, list);
+      }
+      const seen = new Set<string>();
+      const visit = (task: MissionTask) => {
+        if (seen.has(task.id)) return;
+        seen.add(task.id);
+        ordered.push(task);
+        children.get(task.id)?.forEach(visit);
       };
-      visit(null);
+      children.get(null)?.forEach(visit);
+      missionTasks.forEach(visit);
       const maxObservedDepth = missionTasks.reduce((max, t) => Math.max(max, t.depth), 0);
       const subagentTasks = missionTasks.filter((t) => t.parentTaskId !== null);
       const activeSubagents = subagentTasks.filter((t) =>
@@ -609,7 +716,7 @@ export class App implements OnInit, OnDestroy {
   protected readonly routingLadder = computed(() => {
     const mode = this.simulatorMode();
     return this.allTiers.map((tier) => {
-      const ranked = this.rankSimulatedSlots(tier, mode);
+      const ranked = rankSlots(this.backend.overview(), tier, mode);
       return {
         tier,
         meta: this.difficultyOptions.find((d) => d.id === tier)!,
@@ -622,38 +729,22 @@ export class App implements OnInit, OnDestroy {
 
   /** Interactive simulation for any user-typed prompt in the Routing tab. */
   protected readonly simulatedRoute = computed(() => {
-    const text = this.simulatorPrompt().trim().toLowerCase();
-    let tier: DifficultyTier = 'L2';
-    let reason = '常规研发任务，匹配标准均衡档';
-    if (/(review|audit|security|审查|评审|安全|交叉验证)/.test(text)) {
-      tier = 'L4';
-      reason = '命中安全/审查语义，启用 L4 跨模型家族异构审查';
-    } else if (
-      /(architect|refactor|concurrency|deadlock|migration|performance|架构|重构|并发|死锁|性能|底层)/.test(
-        text,
-      ) ||
-      text.length > 200
-    ) {
-      tier = 'L3';
-      reason = '命中复杂工程/重构/并发特征，升级至 L3 顶级推理档';
-    } else if (/(typo|readme|comment|format|lint|文案|注释|格式化|查看|列出|文档)/.test(text)) {
-      tier = 'L1';
-      reason = '轻量查询或机械改动，分配至 L1 低成本闪电档';
-    }
-    const winner = this.pickSimulatedSlot(tier, this.simulatorMode());
+    const tier = estimateTier('', this.simulatorPrompt().trim());
+    const reason = this.difficultyOptions.find(option => option.id === tier)?.hint;
+    const winner = rankSlots(this.backend.overview(), tier, this.simulatorMode())[0];
     return { tier, reason, winner, costUnits: this.tierCostUnits(tier) };
   });
 
   ngOnInit(): void {
-    void this.backend.initialize().then(() => {
-      this.syncNotificationFormFromState();
-    });
+    void this.backend.initialize();
     if (this.backend.desktop) {
       void this.initDesktopWindowState();
     }
   }
 
   ngOnDestroy(): void {
+    this.drawerSession++;
+    this.probeSequence++;
     this.stopDrawerPolling();
     if (this.toastTimer) clearTimeout(this.toastTimer);
     if (this.copiedTimer) clearTimeout(this.copiedTimer);
@@ -691,8 +782,13 @@ export class App implements OnInit, OnDestroy {
     await getCurrentWindow().close();
   }
 
+  @HostListener('window:resize')
+  protected updateViewport(): void {
+    this.narrowWindow.set(window.innerWidth < 1100);
+  }
+
   protected toggleSidebar(): void {
-    this.sidebarCollapsed.update((v) => !v);
+    this.sidebarPreference.set(!this.sidebarCollapsed());
   }
 
   protected toggleComposerCollapsed(): void {
@@ -710,17 +806,89 @@ export class App implements OnInit, OnDestroy {
     return Boolean(this.collapsedMissions()[missionId]);
   }
 
-  protected triggerRefresh(): void {
-    void this.backend.refresh();
-    this.notify('已触发全舰队状态同步', 'info');
+  protected async triggerRefresh(): Promise<void> {
+    if (this.backend.busy() || this.syncing()) return;
+    this.syncing.set(true);
+    try {
+      if (this.backend.ready()) await this.backend.syncAll();
+      else await this.backend.refresh();
+      if (!this.backend.ready()) return;
+      if (!this.backend.desktop) return this.notify('已刷新预览数据', 'info');
+      const offline = this.backend.nodes().length - this.onlineNodeCount();
+      this.notify(offline ? '同步完成，' + offline + ' 台节点未在线，请检查节点连接' : '已同步舰队状态',
+        offline ? 'info' : 'success');
+    } catch (err) {
+      this.notify('同步失败 · ' + errorText(err), 'error');
+    } finally {
+      this.syncing.set(false);
+    }
   }
 
-  protected openAnalyticsTab(): void {
-    this.syncNotificationFormFromState();
-    this.activeTab.set('analytics');
+  private async perform(action: () => Promise<unknown>, message: string): Promise<void> {
+    if (this.backend.busy()) return;
+    try {
+      await action();
+      this.notify(this.backend.desktop ? message : '预览 · ' + message);
+    } catch (err) {
+      this.notify(errorText(err), 'error');
+    }
+  }
+
+  protected async taskAction(task: MissionTask, action: 'dispatch' | 'stop' | 'retry'): Promise<void> {
+    if (action === 'stop') {
+      this.stopConfirmId.set('');
+      await this.perform(() => this.backend.cancelTask(task.id), '已提交停止请求');
+    } else if (action === 'retry') {
+      await this.perform(() => this.backend.retryTaskWithEscalation(task.id), '已重新派发任务');
+    } else {
+      await this.perform(() => this.backend.dispatchTask(task.id), '已派发任务');
+    }
+  }
+
+  protected async advance(id: string): Promise<void> {
+    try {
+      const started = await this.backend.advanceMissionDag(id);
+      this.notify(started.length ? '已推进 ' + started.length + ' 个节点' : '没有节点启动，请检查依赖和路由错误',
+        started.length ? 'success' : 'info');
+    } catch (err) {
+      this.notify(errorText(err), 'error');
+    }
+  }
+
+  protected async changeSlot(slot: AccountModelSlot, tier?: DifficultyTier): Promise<void> {
+    if (this.savingSlot()) return;
+    this.savingSlot.set(slot.id);
+    try {
+      if (tier) await this.backend.toggleSlotTier(slot, tier);
+      else await this.backend.resetSlotHealth(slot.id);
+      this.notify(tier ? '已更新优先承接档位' : '已重置账号健康状态');
+    } catch (err) {
+      this.notify(errorText(err), 'error');
+    } finally {
+      this.savingSlot.set('');
+    }
+  }
+
+  protected syncNode(node: FleetNode): void {
+    void this.perform(() => this.backend.syncNode(node.id), node.name + ' 已同步');
+  }
+
+  protected navigate(tab: FleetTab): void {
+    if (!this.backend.ready()) return;
+    if (tab === 'analytics' && !this.notificationFormReady && this.backend.ready()) {
+      this.syncNotificationFormFromState();
+    }
+    if (tab === this.activeTab()) return;
+    this.confirmingRemoveNodeId.set(null);
+    this.stopConfirmId.set('');
+    this.activeTab.set(tab);
+    const main = document.querySelector('.fleet-main');
+    if (main) main.scrollTop = 0;
   }
 
   protected syncNotificationFormFromState(): void {
+    this.notificationFormReady = true;
+    this.notifyTestFeedback.set(null);
     const cfg = this.backend.notificationSettings();
     this.notifyWebhookEnabled.set(cfg.webhookEnabled);
     this.notifyWebhookUrl.set(cfg.webhookUrl);
@@ -731,30 +899,29 @@ export class App implements OnInit, OnDestroy {
     this.notifyOnSlotUnhealthy.set(cfg.notifyOnSlotUnhealthy);
   }
 
-  protected async saveNotificationConfig(): Promise<void> {
-    const settings: NotificationSettings = {
-      webhookEnabled: this.notifyWebhookEnabled(),
-      webhookUrl: this.notifyWebhookUrl().trim(),
-      wechatViaTermexo: this.notifyWechatViaTermexo(),
-      notifyOnCompleted: this.notifyOnCompleted(),
-      notifyOnFailed: this.notifyOnFailed(),
-      notifyOnApproval: this.notifyOnApproval(),
-      notifyOnSlotUnhealthy: this.notifyOnSlotUnhealthy(),
-    };
-    await this.backend.saveNotificationSettings(settings);
-    this.notify('告警与通知配置已保存');
-  }
-
-  protected async triggerTestNotification(): Promise<void> {
-    await this.saveNotificationConfig();
+  protected async saveNotificationConfig(test = false): Promise<void> {
+    if (this.backend.busy()) return;
+    const settings = this.notificationDraft();
+    this.notifyTestFeedback.set(null);
+    this.notifyFailed.set(false);
+    let testing = false;
     try {
-      const msg = await this.backend.sendTestNotification();
-      this.notifyTestFeedback.set(msg);
-      this.notify(msg);
+      if (settings.webhookEnabled && !isHttpUrl(settings.webhookUrl)) {
+        throw new Error('请填写完整的 HTTP 或 HTTPS Webhook 地址');
+      }
+      if (test && !settings.webhookEnabled && !settings.wechatViaTermexo) {
+        throw new Error('请先启用至少一个通知通道');
+      }
+      if (this.notificationDirty()) await this.backend.saveNotificationSettings(settings);
+      testing = test;
+      const message = test ? await this.backend.sendTestNotification() : '告警与通知配置已保存';
+      this.notifyTestFeedback.set(message);
+      this.notify(message);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.notifyTestFeedback.set(`发送失败：${msg}`);
-      this.notify(msg, 'error');
+      const message = (testing ? '发送失败 · ' : '') + errorText(err);
+      this.notifyFailed.set(true);
+      this.notifyTestFeedback.set(message);
+      this.notify(message, 'error');
     }
   }
 
@@ -766,15 +933,15 @@ export class App implements OnInit, OnDestroy {
     if (!ms || ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
     const secs = ms / 1000;
     if (secs < 60) return `${secs.toFixed(1)} s`;
-    const mins = Math.floor(secs / 60);
-    const rem = Math.round(secs % 60);
+    const mins = Math.floor(Math.round(secs) / 60);
+    const rem = Math.round(secs) % 60;
     return `${mins}m ${rem}s`;
   }
 
   protected formatRelativeTime(ms: number | null | undefined): string {
     if (!ms) return '尚未同步';
     const diff = Math.max(0, Date.now() - ms);
-    if (diff < 15000) return '刚刚同步';
+    if (diff < 15000) return '刚刚';
     if (diff < 60000) return `${Math.floor(diff / 1000)} 秒前`;
     if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
     return `${Math.floor(diff / 3600000)} 小时前`;
@@ -783,6 +950,7 @@ export class App implements OnInit, OnDestroy {
   protected openNewNodeModal(): void {
     this.resetNodeForm();
     this.nodeModalOpen.set(true);
+    this.focusDialog('.modal-panel input');
   }
 
   protected editNode(node: FleetNode): void {
@@ -798,6 +966,7 @@ export class App implements OnInit, OnDestroy {
     this.nodeProbeResult.set(null);
     this.nodeConnectError.set('');
     this.nodeModalOpen.set(true);
+    this.focusDialog('.modal-panel input');
   }
 
   protected resetNodeForm(): void {
@@ -824,59 +993,85 @@ export class App implements OnInit, OnDestroy {
 
   protected async confirmRemoveNode(nodeId: string): Promise<void> {
     this.confirmingRemoveNodeId.set(null);
-    await this.backend.removeNode(nodeId);
-    this.notify('已从舰队拓扑中移除该节点', 'info');
+    await this.perform(async () => {
+      await this.backend.removeNode(nodeId);
+      if (this.slotNodeFilter() === nodeId) this.slotNodeFilter.set('all');
+    }, '已移除节点');
+  }
+
+  protected resetProbe(): void {
+    this.probeSequence++;
+    this.nodeProbing.set(false);
+    this.nodeProbeResult.set(null);
+    this.nodeConnectError.set('');
+  }
+
+  protected closeNodeModal(): void {
+    this.resetProbe();
+    this.nodeToken.set('');
+    this.nodeModalOpen.set(false);
+    this.restoreFocus();
+  }
+
+  protected readonly reuseNodeToken = computed(() =>
+    this.backend.nodes().some(n => n.id === this.editingNodeId() && n.endpoint === this.nodeEndpoint().trim()));
+
+  private validateNode(): boolean {
+    this.resetProbe();
+    if (!isHttpUrl(this.nodeEndpoint())) {
+      this.nodeConnectError.set('请填写完整的 HTTP 或 HTTPS MCP 地址');
+    } else if (!this.nodeToken().trim() && !this.reuseNodeToken() && this.backend.desktop) {
+      this.nodeConnectError.set('请从 Termexo 设置中的 AI 操控（MCP）复制 Access Token');
+    }
+    return !this.nodeConnectError();
   }
 
   protected async testNodeConnection(): Promise<void> {
+    if (this.nodeProbing() || !this.validateNode()) return;
+    const sequence = this.probeSequence;
     this.nodeProbing.set(true);
     try {
       const result = await this.backend.probeNode(
-        this.nodeEndpoint(),
-        this.nodeToken(),
-        this.nodeAllowInsecureTls(),
+        this.nodeEndpoint().trim(), this.nodeToken().trim(), this.nodeAllowInsecureTls(), this.editingNodeId(),
       );
-      this.nodeProbeResult.set(result);
+      if (sequence === this.probeSequence) this.nodeProbeResult.set(result);
     } catch (err) {
-      this.nodeProbeResult.set({
-        reachable: false,
-        latencyMs: 0,
-        workspaceCount: 0,
-        terminalCount: 0,
-        supportsAccountRouting: false,
-        supportsMcpProfiles: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (sequence === this.probeSequence) this.nodeConnectError.set(errorText(err));
     } finally {
-      this.nodeProbing.set(false);
+      if (sequence === this.probeSequence) this.nodeProbing.set(false);
     }
   }
 
   protected async connectNode(): Promise<void> {
-    if (this.backend.busy()) return;
-    this.nodeConnectError.set('');
-    const tags = this.nodeTags()
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    try {
-      await this.backend.upsertNode({
-        id: this.editingNodeId(),
-        name: this.nodeName(),
-        transportType: this.nodeTransport(),
-        endpoint: this.nodeEndpoint(),
-        token: this.nodeToken() || undefined,
-        tags,
-        maxConcurrency: Number(this.nodeMaxConcurrency()) || 4,
-        allowInsecureTls: this.nodeAllowInsecureTls(),
-      });
-    } catch (error) {
-      this.nodeConnectError.set(error instanceof Error ? error.message : String(error));
+    if (this.backend.busy() || !this.validateNode()) return;
+    const limit = this.nodeMaxConcurrency();
+    if (!Number.isInteger(limit) || limit < 1 || limit > 16) {
+      this.nodeConnectError.set('最大并发任务数应为 1–16 的整数');
       return;
     }
-    this.nodeModalOpen.set(false);
-    this.resetNodeForm();
-    this.notify('Termexo 节点已连接');
+    const sequence = this.probeSequence;
+    try {
+      const node = await this.backend.upsertNode({
+        id: this.editingNodeId(),
+        name: this.nodeName().trim() || 'Termexo',
+        transportType: this.nodeTransport(),
+        endpoint: this.nodeEndpoint().trim(),
+        token: this.nodeToken().trim() || undefined,
+        tags: parseTags(this.nodeTags()),
+        maxConcurrency: limit,
+        allowInsecureTls: this.nodeAllowInsecureTls(),
+      });
+      if (sequence === this.probeSequence) {
+        if (!this.editingNodeId() && !this.missionGoal().trim() && this.activeTab() === 'missions') {
+          this.selectMissionNode(node.id);
+        }
+        this.closeNodeModal();
+        this.nodeQuery.set('');
+      }
+      this.notify(this.backend.desktop ? '已连接 ' + node.name : '预览 · 已添加模拟节点');
+    } catch (error) {
+      if (sequence === this.probeSequence) this.nodeConnectError.set(errorText(error));
+    }
   }
 
   protected nodeActiveCount(nodeId: string): number {
@@ -970,6 +1165,9 @@ export class App implements OnInit, OnDestroy {
       cancelled: '已取消',
       draft: '草稿',
       paused: '已暂停',
+      auth_expired: '登录过期',
+      rate_limited: '限流冷却',
+      task_failed: '任务失败',
     };
     return map[status] ?? status;
   }
@@ -1026,13 +1224,86 @@ export class App implements OnInit, OnDestroy {
     }
   }
 
+  private focusDialog(selector: string): void {
+    if (!this.returnFocus) this.returnFocus = document.activeElement as HTMLElement;
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(selector)?.focus());
+  }
+
+  private restoreFocus(): void {
+    requestAnimationFrame(() => {
+      if (this.dialogOpen()) return;
+      this.returnFocus?.focus({ preventScroll: true });
+      this.returnFocus = null;
+    });
+  }
+
+  protected closeMcpDrawer(): void {
+    this.mcpDrawerOpen.set(false);
+    this.restoreFocus();
+  }
+
+  protected closePalette(): void {
+    this.commandPaletteOpen.set(false);
+    this.restoreFocus();
+  }
+
   protected openCommandPalette(): void {
+    if (this.dialogOpen()) return;
     this.commandQuery.set('');
     this.commandSelectedIndex.set(0);
     this.commandPaletteOpen.set(true);
-    setTimeout(() => {
-      this.cmdSearchInput()?.nativeElement.focus();
-    }, 10);
+    this.focusDialog('.cmd-search-input');
+  }
+
+  protected locateMission(id: string): void {
+    this.returnFocus = null;
+    this.navigate('missions');
+    this.resetMissionFilter();
+    this.collapsedMissions.update(map => ({ ...map, [id]: false }));
+    requestAnimationFrame(() => {
+      const card = document.getElementById('mission-' + id);
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'start' });
+    });
+  }
+
+  protected resetMissionFilter(): void {
+    this.missionQuery.set('');
+    this.missionFilter.set('all');
+  }
+
+  protected startWriting(): void {
+    this.navigate('missions');
+    this.composerCollapsed.set(false);
+    this.pinTarget();
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.prompt-goal-input')?.focus());
+  }
+
+  protected reuseMission(mission: Mission): void {
+    this.keepPrompt();
+    this.missionTitle.set(mission.title);
+    this.missionGoal.set(mission.goalPrompt);
+    this.startWriting();
+    this.notify('已填入标题和目标，请核对当前工作区和执行设置', 'info');
+  }
+
+  private keepPrompt(): void {
+    if (this.missionTitle() || this.missionGoal()) this.previousPrompt.set({
+      title: this.missionTitle(), goal: this.missionGoal(), workflow: this.selectedWorkflow(),
+      difficulty: this.selectedDifficulty(), mode: this.selectedExecutionMode(),
+    });
+  }
+
+  protected undoPrompt(): void {
+    const previous = this.previousPrompt();
+    if (!previous) return;
+    this.missionTitle.set(previous.title);
+    this.missionGoal.set(previous.goal);
+    this.selectedDifficulty.set(previous.difficulty);
+    this.selectWorkflow(previous.workflow);
+    this.selectedExecutionMode.set(previous.mode);
+    this.previousPrompt.set(null);
+    this.startWriting();
   }
 
   protected updateCommandQuery(q: string): void {
@@ -1042,7 +1313,7 @@ export class App implements OnInit, OnDestroy {
 
   protected handlePaletteKeydown(event: KeyboardEvent): void {
     const items = this.filteredCommands();
-    if (!items.length) return;
+    if (event.isComposing || !items.length) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       this.commandSelectedIndex.update((i) => (i + 1) % items.length);
@@ -1054,14 +1325,32 @@ export class App implements OnInit, OnDestroy {
       const target = items[this.commandSelectedIndex()] ?? items[0];
       if (target) this.runCommandAction(target);
     }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      requestAnimationFrame(() => document.querySelector('.cmd-item.selected')?.scrollIntoView({ block: 'nearest' }));
+    }
   }
 
   @HostListener('window:keydown', ['$event'])
   protected handleGlobalKeydown(event: KeyboardEvent): void {
+    if (event.isComposing) return;
+    if (event.key === 'Tab' && this.dialogOpen()) {
+      const dialog = document.querySelector('[role=dialog]');
+      const controls = dialog?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled),input:not(:disabled),select:not(:disabled),[tabindex="0"]',
+      );
+      if (controls?.length) {
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if ((event.shiftKey && event.target === first) || (!event.shiftKey && event.target === last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault();
       if (this.commandPaletteOpen()) {
-        this.commandPaletteOpen.set(false);
+        this.closePalette();
       } else {
         this.openCommandPalette();
       }
@@ -1069,14 +1358,16 @@ export class App implements OnInit, OnDestroy {
     }
 
     if (event.key === 'Escape') {
-      if (this.commandPaletteOpen()) this.commandPaletteOpen.set(false);
+      if (this.commandPaletteOpen()) this.closePalette();
       else if (this.terminalDrawer()) this.closeTerminalDrawer();
-      else if (this.nodeModalOpen()) this.nodeModalOpen.set(false);
-      else if (this.mcpDrawerOpen()) this.mcpDrawerOpen.set(false);
+      else if (this.nodeModalOpen()) this.closeNodeModal();
+      else if (this.mcpDrawerOpen()) this.closeMcpDrawer();
       else if (this.confirmingRemoveNodeId()) this.confirmingRemoveNodeId.set(null);
+      else this.stopConfirmId.set('');
       return;
     }
 
+    if (this.dialogOpen()) return;
     // Alt + 1..6 quick view switching
     if (event.altKey && !event.ctrlKey && !event.metaKey) {
       const tabOrder: FleetTab[] = ['missions', 'tree', 'inbox', 'routing', 'nodes', 'analytics'];
@@ -1084,8 +1375,7 @@ export class App implements OnInit, OnDestroy {
       if (idx >= 0 && idx < tabOrder.length) {
         event.preventDefault();
         const tab = tabOrder[idx];
-        if (tab === 'analytics') this.openAnalyticsTab();
-        else this.activeTab.set(tab);
+        this.navigate(tab);
         return;
       }
     }
@@ -1093,7 +1383,12 @@ export class App implements OnInit, OnDestroy {
     // `[` toggles sidebar when not typing in a form field
     const tag = (event.target as HTMLElement | null)?.tagName?.toLowerCase();
     const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
-    if (!isTyping && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === '[') {
+    if (isTyping || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === '/') {
+      event.preventDefault();
+      document.querySelector<HTMLInputElement>('fleet-search input')?.focus();
+    }
+    if (event.key === '[') {
       event.preventDefault();
       this.toggleSidebar();
     }
@@ -1104,10 +1399,12 @@ export class App implements OnInit, OnDestroy {
     this.commandQuery.set('');
     this.commandSelectedIndex.set(0);
     action.run();
+    this.restoreFocus();
   }
 
   protected applyMissionPreset(preset: MissionPreset): void {
-    this.composerCollapsed.set(false);
+    this.keepPrompt();
+    this.startWriting();
     this.missionTitle.set(preset.title);
     this.missionGoal.set(preset.goal);
     this.selectWorkflow(preset.workflow);
@@ -1115,6 +1412,8 @@ export class App implements OnInit, OnDestroy {
   }
 
   protected clearComposer(): void {
+    this.keepPrompt();
+    this.startWriting();
     this.missionTitle.set('');
     this.missionGoal.set('');
   }
@@ -1126,9 +1425,24 @@ export class App implements OnInit, OnDestroy {
     }
   }
 
+  protected toggleWorkspaces(nodeId: string): void {
+    this.expandedWorkspaces.update(state => ({ ...state, [nodeId]: !state[nodeId] }));
+  }
+
+  protected writeInWorkspace(nodeId: string, workspaceId: string): void {
+    this.selectMissionNode(nodeId);
+    this.selectedWorkspaceId.set(workspaceId);
+    this.startWriting();
+  }
+
+  protected pinTarget(): void {
+    if (!this.selectedNodeId()) this.selectedNodeId.set(this.resolvedNodeId());
+    if (!this.selectedWorkspaceId()) this.selectedWorkspaceId.set(this.resolvedWorkspaceId());
+  }
+
   protected selectMissionNode(nodeId: string): void {
     this.selectedNodeId.set(nodeId);
-    this.selectedWorkspaceId.set('');
+    this.selectedWorkspaceId.set(this.activeNodeSnapshot()?.workspaces[0]?.id ?? '');
     this.selectedMcpProfileId.set('');
   }
 
@@ -1137,63 +1451,63 @@ export class App implements OnInit, OnDestroy {
   }
 
   protected handleGoalKeydown(event: KeyboardEvent): void {
-    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+    if (!event.isComposing && !event.repeat && (event.ctrlKey || event.metaKey) && event.key === 'Enter') {
       event.preventDefault();
       void this.launchMission();
     }
   }
 
   protected applyNodePreset(kind: 'local' | 'lan' | 'tailscale'): void {
-    this.nodeProbeResult.set(null);
-    this.nodeConnectError.set('');
+    this.resetProbe();
+    this.nodeToken.set('');
+    this.nodeAllowInsecureTls.set(false);
     if (kind === 'local') {
       this.nodeName.set('本机 Termexo');
       this.nodeTransport.set('local');
       this.nodeEndpoint.set('http://127.0.0.1:7421/mcp');
       this.nodeTags.set('local, windows');
-      this.nodeAllowInsecureTls.set(false);
     } else if (kind === 'lan') {
       this.nodeName.set('局域网构建机');
       this.nodeTransport.set('lan');
       this.nodeEndpoint.set('http://192.168.1.50:7421/mcp');
       this.nodeTags.set('lan, macos');
-      this.nodeAllowInsecureTls.set(true);
     } else {
       this.nodeName.set('Tailscale 远程节点');
       this.nodeTransport.set('lan');
       this.nodeEndpoint.set('http://100.64.0.10:7421/mcp');
       this.nodeTags.set('vpn, linux');
-      this.nodeAllowInsecureTls.set(true);
     }
   }
 
   protected async launchMission(): Promise<void> {
-    if (this.backend.busy()) return;
+    if (this.backend.busy() || this.launching()) return;
     const goal = this.missionGoal().trim();
     const rawTitle = this.missionTitle().trim();
-    const title = rawTitle || goal.split(/\r?\n/)[0].slice(0, 28);
+    const title = rawTitle || Array.from(goal.split(/\r?\n/)[0]).slice(0, 28).join('');
     if (!title || !goal) {
+      this.startWriting();
       this.notify('请输入任务目标描述（按 Ctrl+Enter 可直接下发）', 'info');
       return;
     }
     const nodeId = this.resolvedNodeId();
     const workspaceId = this.resolvedWorkspaceId();
-    if (!nodeId || !workspaceId) {
-      this.openNewNodeModal();
-      this.notify('请先连接至少一台本机或远程 Termexo', 'error');
+    const issue = this.launchIssue() || this.plannerIssue();
+    if (issue) {
+      if (!this.backend.nodes().length) this.openNewNodeModal();
+      else this.advancedComposerOpen.set(true);
+      this.notify(issue, 'error');
       return;
     }
     const mcpProfile =
       this.availableMcpProfiles().find((p) => p.id === this.selectedMcpProfileId())?.id ||
       this.availableMcpProfiles().find((p) => p.name.toLowerCase() === 'termexo fleet')?.id ||
       null;
-    const requiredNodeTags = this.requiredTagsInput()
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
+    const requiredNodeTags = parseTags(this.requiredTagsInput());
+    this.launching.set(true);
+    const submittedTitle = this.missionTitle();
+    const submittedGoal = this.missionGoal();
     try {
-      await this.backend.createMission({
+      const [mission, task] = await this.backend.createMission({
         title,
         goalPrompt: goal,
         nodeId,
@@ -1218,20 +1532,31 @@ export class App implements OnInit, OnDestroy {
         fleetMcpProfileId: mcpProfile,
         autoDispatch: true,
       });
+      if (this.missionTitle() === submittedTitle && this.missionGoal() === submittedGoal) {
+        this.missionTitle.set('');
+        this.missionGoal.set('');
+        this.previousPrompt.set(null);
+        if (this.activeTab() === 'missions' && !this.dialogOpen()) this.locateMission(mission.id);
+      }
+      if (task.lastError) {
+        this.notify('任务已保存，启动未确认。请查看流水线并在原任务上重试，避免重复创建。', 'error');
+      } else {
+        this.notify(this.backend.desktop ? '任务已下发至 Termexo' : '已创建模拟任务，未向真实终端发送指令');
+      }
     } catch (error) {
-      this.notify(error instanceof Error ? error.message : String(error), 'error');
-      return;
+      this.notify(errorText(error), 'error');
+    } finally {
+      this.launching.set(false);
     }
-    this.missionTitle.set('');
-    this.missionGoal.set('');
-    this.notify('任务已按难度路由并下发至 Termexo 执行');
   }
 
   protected openMcpDrawer(): void {
+    this.mcpVisible.set(false);
     this.mcpRemote.set(false);
     this.mcpRemoteUrl.set(this.backend.overview().mcpRemoteUrl ?? '');
     this.mcpRemoteError.set('');
     this.mcpDrawerOpen.set(true);
+    this.focusDialog('.modal-panel .mode-btn');
   }
 
   protected async saveMcpRemoteUrl(): Promise<void> {
@@ -1249,6 +1574,9 @@ export class App implements OnInit, OnDestroy {
   }
 
   protected async copyFleetMcpConfig(remote = false): Promise<void> {
+    if (!this.backend.ready() || !this.backend.overview().mcpServerRunning) {
+      return this.notify('反向 MCP 服务尚未就绪', 'error');
+    }
     const snippet = this.backend.buildTermexoMcpProfileSnippet(remote);
     await this.copyText(
       remote ? 'mcp-remote' : 'mcp-local',
@@ -1290,32 +1618,20 @@ export class App implements OnInit, OnDestroy {
     branch: string | null;
   }): Promise<void> {
     this.stopDrawerPolling();
+    this.drawerSession++;
     this.drawerAutoRefresh.set(false);
-    this.drawerReplyDraft.set('');
-    this.terminalDrawer.set({
-      ...meta,
-      text: '正在拉取 Termexo 实时终端输出...',
-      loading: true,
-      updatedAtMs: Date.now(),
-    });
-    try {
-      const text = await this.backend.readTerminalTail(meta.nodeId, meta.terminalId);
-      this.terminalDrawer.update((cur) =>
-        cur ? { ...cur, text, loading: false, updatedAtMs: Date.now() } : null,
-      );
-      this.scrollTerminalToBottom();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.terminalDrawer.update((cur) =>
-        cur ? { ...cur, text: `读取失败：${msg}`, loading: false, updatedAtMs: Date.now() } : null,
-      );
-    }
+    this.scrolledBack.set(false);
+    this.terminalDrawer.set({ ...meta, text: '', loading: false, updatedAtMs: 0, error: '' });
+    this.focusDialog('.drawer-term-input');
+    await this.refreshTerminalDrawer();
   }
 
   protected closeTerminalDrawer(): void {
+    this.drawerSession++;
     this.stopDrawerPolling();
     this.drawerAutoRefresh.set(false);
     this.terminalDrawer.set(null);
+    this.restoreFocus();
   }
 
   protected toggleDrawerAutoRefresh(): void {
@@ -1325,7 +1641,7 @@ export class App implements OnInit, OnDestroy {
       this.stopDrawerPolling();
       this.drawerPollTimer = setInterval(() => {
         if (this.terminalDrawer()) {
-          void this.refreshTerminalDrawer(true);
+          void this.refreshTerminalDrawer();
         } else {
           this.stopDrawerPolling();
         }
@@ -1343,115 +1659,84 @@ export class App implements OnInit, OnDestroy {
     }
   }
 
-  private scrollTerminalToBottom(): void {
-    setTimeout(() => {
-      const el = this.terminalOutputEl()?.nativeElement;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
-      }
-    }, 20);
+  protected onOutputScroll(): void {
+    const el = this.terminalOutputEl()?.nativeElement;
+    if (el) this.scrolledBack.set(el.scrollHeight - el.scrollTop - el.clientHeight > 24);
   }
 
-  protected async refreshTerminalDrawer(silent = false): Promise<void> {
+  protected scrollTerminalToBottom(): void {
+    const el = this.terminalOutputEl()?.nativeElement;
+    if (el) el.scrollTop = el.scrollHeight;
+    this.scrolledBack.set(false);
+  }
+
+  protected async refreshTerminalDrawer(): Promise<void> {
     const cur = this.terminalDrawer();
-    if (!cur) return;
-    if (!silent) {
-      this.terminalDrawer.set({ ...cur, loading: true });
-    }
+    if (!cur || cur.loading) return;
+    const session = this.drawerSession;
+    this.terminalDrawer.set({ ...cur, loading: true });
     try {
       const text = await this.backend.readTerminalTail(cur.nodeId, cur.terminalId);
-      this.terminalDrawer.update((state) =>
-        state ? { ...state, text, loading: false, updatedAtMs: Date.now() } : null,
-      );
-      this.scrollTerminalToBottom();
+      if (session !== this.drawerSession) return;
+      this.terminalDrawer.set({ ...cur, text, error: '', loading: false, updatedAtMs: Date.now() });
+      requestAnimationFrame(() => {
+        if (session === this.drawerSession && !this.scrolledBack()) this.scrollTerminalToBottom();
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.terminalDrawer.update((state) =>
-        state ? { ...state, text: `读取失败：${msg}`, loading: false, updatedAtMs: Date.now() } : null,
-      );
+      if (session === this.drawerSession) {
+        this.terminalDrawer.set({ ...cur, error: errorText(err), loading: false });
+      }
     }
   }
 
   protected async copyTerminalOutput(): Promise<void> {
     const cur = this.terminalDrawer();
-    if (!cur) return;
-    await this.copyText('terminal-out', cur.text, '已复制当前终端输出');
+    if (cur?.text) await this.copyText('terminal-out', cur.text, '已复制当前终端输出');
   }
 
-  protected async sendDrawerReply(overrideText?: string): Promise<void> {
-    const cur = this.terminalDrawer();
-    if (!cur) return;
-    const text = (overrideText ?? this.drawerReplyDraft()).trim();
-    if (!text) return;
-    await this.backend.replyTerminal(cur.nodeId, cur.terminalId, text);
-    if (!overrideText) this.drawerReplyDraft.set('');
-    this.notify(`已发送「${text}」至 Termexo 终端`);
-    await this.refreshTerminalDrawer();
+  protected terminalKey(nodeId: string, terminalId: string | null): string {
+    return JSON.stringify([nodeId, terminalId]);
   }
 
-  protected async nudgeWaitingTask(task: MissionTask): Promise<void> {
-    if (!task.assignedNodeId || !task.termexoTerminalId) return;
-    await this.backend.replyTerminal(
-      task.assignedNodeId,
-      task.termexoTerminalId,
-      '继续执行当前任务，完成后输出改动摘要。',
-    );
-    this.notify(`已向「${task.title}」发送继续指令`);
+  protected updateReplyDraft(key: string, value: string): void {
+    this.replyDrafts.update(drafts => ({ ...drafts, [key]: value }));
+    this.sendErrors.update(errors => ({ ...errors, [key]: '' }));
   }
 
-  protected updateReplyDraft(id: string, value: string): void {
-    this.replyDrafts.update((drafts) => ({ ...drafts, [id]: value }));
+  protected replyKeydown(event: KeyboardEvent, nodeId: string, terminalId: string | null): void {
+    if (event.key === 'Enter' && !event.isComposing && !event.repeat) {
+      event.preventDefault();
+      void this.sendReply(nodeId, terminalId);
+    }
   }
 
-  protected async sendQuickReply(
-    attentionId: string,
-    nodeId: string,
-    terminalId: string | null,
-    text: string,
-  ): Promise<void> {
+  protected async sendReply(nodeId: string, terminalId: string | null, quickText?: string): Promise<void> {
     if (!terminalId) return;
-    await this.backend.replyTerminal(nodeId, terminalId, text);
-    this.updateReplyDraft(attentionId, '');
-    this.notify(`已发送「${text}」到 Termexo 终端`);
-  }
-
-  protected async sendAttentionReply(
-    attentionId: string,
-    nodeId: string,
-    terminalId: string | null,
-  ): Promise<void> {
-    const text = (this.replyDrafts()[attentionId] ?? '').trim();
-    if (!text) return;
-    await this.sendQuickReply(attentionId, nodeId, terminalId, text);
+    const key = this.terminalKey(nodeId, terminalId);
+    const draft = this.replyDrafts()[key] ?? '';
+    const text = (quickText ?? draft).trim();
+    if (!text || this.sending()[key]) return;
+    this.sending.update(state => ({ ...state, [key]: true }));
+    this.sendErrors.update(errors => ({ ...errors, [key]: '' }));
+    try {
+      await this.backend.replyTerminal(nodeId, terminalId, text);
+      if (!quickText && this.replyDrafts()[key] === draft) this.updateReplyDraft(key, '');
+      this.notify(this.backend.desktop ? '已发送到终端' : '预览 · 已模拟发送，未写入真实终端');
+      const drawer = this.terminalDrawer();
+      if (drawer?.nodeId === nodeId && drawer.terminalId === terminalId) {
+        await this.refreshTerminalDrawer();
+      }
+    } catch (err) {
+      const message = '发送失败 · ' + errorText(err);
+      this.sendErrors.update(errors => ({ ...errors, [key]: message }));
+      this.notify(message, 'error');
+    } finally {
+      this.sending.update(state => ({ ...state, [key]: false }));
+    }
   }
 
   protected tierToneClass(tier: DifficultyTier): string {
     return `tier-${tier.toLowerCase()}`;
-  }
-
-  private rankSimulatedSlots(tier: DifficultyTier, mode: RoutingMode): AccountModelSlot[] {
-    const healthy = this.backend
-      .slots()
-      .filter((s) => s.health === 'healthy' && s.activeCount < Math.max(1, s.maxConcurrency));
-    if (!healthy.length) return [];
-    const exact = healthy.filter((s) => !s.supportedTiers.length || s.supportedTiers.includes(tier));
-    const pool = exact.length ? exact : healthy;
-    const score = (slot: AccountModelSlot): number => {
-      const modeScore =
-        mode === 'cost'
-          ? (6 - Math.min(5, slot.costTier)) * 120 + slot.qualityTier * 20
-          : mode === 'quality'
-            ? slot.qualityTier * 140 - slot.costTier * 10
-            : 150 -
-              Math.abs(slot.qualityTier - (tier === 'L1' ? 2 : tier === 'L2' ? 3 : 5)) * 35 +
-              (6 - slot.costTier) * 30;
-      return modeScore + slot.priority * 10 - slot.activeCount * 60;
-    };
-    return [...pool].sort((a, b) => score(b) - score(a));
-  }
-
-  private pickSimulatedSlot(tier: DifficultyTier, mode: RoutingMode): AccountModelSlot | null {
-    return this.rankSimulatedSlots(tier, mode)[0] ?? null;
   }
 
   private notify(text: string, tone: 'success' | 'error' | 'info' = 'success'): void {

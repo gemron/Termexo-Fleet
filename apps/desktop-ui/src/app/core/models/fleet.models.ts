@@ -186,6 +186,7 @@ export interface GuardrailPolicy {
 
 export interface Mission {
   id: string;
+  workspaceName?: string | null;
   title: string;
   goalPrompt: string;
   nodeId: string;
@@ -264,6 +265,7 @@ export interface FleetStateOverview {
   analytics: FleetAnalytics;
   notificationSettings: NotificationSettings;
   mcpServerUrl: string;
+  mcpServerRunning: boolean;
   mcpRemoteUrl: string | null;
   mcpServerToken: string;
 }
