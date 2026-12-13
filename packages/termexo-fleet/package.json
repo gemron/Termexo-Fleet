@@ -1,6 +1,6 @@
 {
   "name": "termexo-fleet",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Run the Termexo Fleet AI coding fleet commander directly from npm on Windows, macOS and Linux",
   "type": "module",
   "bin": {

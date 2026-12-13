@@ -1,6 +1,6 @@
 {
   "name": "termexo-fleet",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Local-first AI fleet commander for orchestrating Termexo instances",
   "private": true,
   "license": "MIT",
