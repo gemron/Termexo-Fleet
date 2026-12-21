@@ -15,16 +15,14 @@
  *   node scripts/render-promo-video.mjs --vertical   # 1080x1920 9:16 mobile portrait
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, createReadStream, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
-import { createRequire } from 'node:module';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { generateSoundtrackWav } from './promo/soundtrack.mjs';
+import { findBrowserExecutable, loadPlaywright, startStaticServer } from './ui-preview.mjs';
 
-const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 
@@ -47,73 +45,6 @@ const previewFramesDir = previewFlagIdx >= 0 ? process.argv[previewFlagIdx + 1] 
 if (!existsSync(path.join(distDir, 'index.html'))) {
   console.error(`Production UI build not found at ${distDir}. Run "npm run build" first.`);
   process.exit(1);
-}
-
-function loadPlaywright() {
-  const candidates = [
-    'playwright',
-    path.join(process.env.APPDATA || '', 'npm', 'node_modules', 'playwright'),
-    '/usr/local/lib/node_modules/playwright',
-  ];
-  for (const mod of candidates) {
-    if (!mod) continue;
-    try {
-      return require(mod);
-    } catch {
-      // try next
-    }
-  }
-  throw new Error('Playwright is required to render the promo video (npm install -g playwright).');
-}
-
-function findBrowserExecutable() {
-  const candidates = [
-    process.env.PROMO_BROWSER_PATH,
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/google-chrome',
-  ];
-  return candidates.find((p) => p && existsSync(p));
-}
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.json': 'application/json',
-  '.woff2': 'font/woff2',
-};
-
-function startStaticServer(rootDir) {
-  return new Promise((resolve) => {
-    const server = http.createServer((req, res) => {
-      const clean = decodeURIComponent((req.url || '/').split('?')[0]);
-      let fp = path.join(rootDir, clean === '/' ? 'index.html' : clean);
-      if (!existsSync(fp) || statSync(fp).isDirectory()) {
-        const fallback = path.join(rootDir, 'index.html');
-        if (existsSync(fallback)) {
-          fp = fallback;
-        } else {
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-      }
-      const ext = path.extname(fp).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-      createReadStream(fp).pipe(res);
-    });
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      resolve({ server, url: `http://127.0.0.1:${port}/` });
-    });
-  });
 }
 
 mkdirSync(outDir, { recursive: true });
@@ -143,17 +74,6 @@ try {
   await uiPage.goto(uiServer.url, { waitUntil: 'networkidle' });
   await uiPage.waitForTimeout(450);
 
-  // Polish browser-preview footer text purely for the launch film so it matches native Tauri desktop
-  await uiPage.evaluate(() => {
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      if (node.nodeValue && node.nodeValue.includes('浏览器预览模式')) {
-        node.nodeValue = node.nodeValue.replace('浏览器预览模式', '本地引擎在线 · Rust Core');
-      }
-    }
-  });
-
   const rectOf = async (locator) => {
     const box = await locator.first().boundingBox();
     return box ? { x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.width), h: Math.round(box.height) } : null;
@@ -168,6 +88,7 @@ try {
   await uiPage.screenshot({ path: path.join(stageAssetsDir, 'missions-clean.png') });
 
   // Typed preset mission deck (L3/L4 route preview glowing)
+  await uiPage.locator('.templates-trigger').click();
   await uiPage.locator('.preset-chip', { hasText: '架构重构 + L4 审查' }).click();
   await uiPage.waitForTimeout(220);
   await uiPage.screenshot({ path: path.join(stageAssetsDir, 'missions-typed.png') });
@@ -177,13 +98,13 @@ try {
   await uiPage.waitForTimeout(320);
   coords.termViewport = await rectOf(uiPage.locator('.terminal-output'));
   coords.drawerReply = await rectOf(uiPage.locator('.drawer-reply-bar'));
-  coords.approveBtn = await rectOf(uiPage.locator('.drawer-reply-bar .quick-chip', { hasText: '同意' }));
+  coords.replyBtn = await rectOf(uiPage.locator('.drawer-reply-bar .quick-chip', { hasText: '继续执行' }));
   await uiPage.screenshot({ path: path.join(stageAssetsDir, 'terminal-drawer.png') });
   await uiPage.keyboard.press('Escape');
   await uiPage.waitForTimeout(180);
 
   // Routing Ladder: L1, L3, L4 dynamic states
-  await uiPage.locator('.nav-item', { hasText: '难度天梯与账号池' }).click();
+  await uiPage.locator('.nav-item', { hasText: '模型与路由' }).click();
   await uiPage.waitForTimeout(220);
   const chipL1 = uiPage.locator('.sim-sample-chip', { hasText: '修文档错别字' });
   const chipL3 = uiPage.locator('.sim-sample-chip', { hasText: '重构并发调度' });
@@ -205,26 +126,20 @@ try {
   await uiPage.screenshot({ path: path.join(stageAssetsDir, 'routing-l4.png') });
 
   // Sub-Agent Swarm Tree
-  await uiPage.locator('.nav-item', { hasText: '子 Agent 蜂群树' }).click();
+  await uiPage.locator('.nav-item', { hasText: 'Agent 协作树' }).click();
   await uiPage.waitForTimeout(220);
   coords.swarmTree = await rectOf(uiPage.locator('.swarm-tree'));
   await uiPage.screenshot({ path: path.join(stageAssetsDir, 'swarm-tree.png') });
 
   // Multi-Machine Fleet Topology
-  await uiPage.locator('.nav-item', { hasText: '多机舰队拓扑' }).click();
+  await uiPage.locator('.nav-item', { hasText: '节点管理' }).click();
   await uiPage.waitForTimeout(220);
-  coords.topology = await rectOf(uiPage.locator('.topology-canvas'));
+  coords.topology = await rectOf(uiPage.locator('.node-grid'));
   await uiPage.screenshot({ path: path.join(stageAssetsDir, 'topology.png') });
 
-  // Execution Ledger & Multi-Channel Alerts (enable switches so emerald UI shines)
-  await uiPage.locator('.nav-item', { hasText: '效能账本与通知' }).click();
-  await uiPage.waitForTimeout(220);
-  const switches = uiPage.locator('.notify-channel .ui-switch');
-  if ((await switches.count()) >= 2) {
-    await switches.nth(0).click();
-    await switches.nth(1).click();
-    await uiPage.waitForTimeout(160);
-  }
+  // Execution metrics and history. Notification settings live in their own view.
+  await uiPage.locator('.nav-item', { hasText: '运行统计' }).click();
+  await uiPage.locator('.ledger-table').waitFor();
   await uiPage.screenshot({ path: path.join(stageAssetsDir, 'analytics.png') });
 
   // Global Command Palette (Ctrl+K)

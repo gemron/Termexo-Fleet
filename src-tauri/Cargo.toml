@@ -19,6 +19,7 @@ fleet-mcp-server = { path = "../crates/fleet-mcp-server" }
 fleet-orchestrator = { path = "../crates/fleet-orchestrator" }
 fleet-protocol = { path = "../crates/fleet-protocol" }
 fleet-router = { path = "../crates/fleet-router" }
+futures-util = "0.3"
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

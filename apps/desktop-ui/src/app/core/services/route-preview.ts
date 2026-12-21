@@ -18,21 +18,73 @@ interface Target {
   preferredAgent: AgentType | null;
   requiredNodeTags: string[];
   executionMode: 'task' | 'terminal';
+  pinNode?: boolean;
+}
+
+export function slotHealthy(slot: AccountModelSlot, now: number): boolean {
+  return slot.health === 'healthy' ||
+    (slot.health === 'rate_limited' && slot.cooldownUntilMs !== null && slot.cooldownUntilMs <= now);
+}
+
+function slotAvailable(slot: AccountModelSlot, now: number): boolean {
+  return slotHealthy(slot, now) && slot.activeCount < Math.max(1, slot.maxConcurrency);
+}
+
+/** Keep the node cards, account filters and routing preview on the same capacity rules. */
+export function summarizeSlots(state: FleetStateOverview, now = Date.now()) {
+  const nodes = new Map(state.nodes.map(node => [node.id, { active: 0, total: 0, available: 0, unhealthy: 0 }]));
+  const unhealthyIds = new Set<string>();
+  const availableIds = new Set<string>();
+  for (const slot of state.slots) {
+    const node = nodes.get(slot.nodeId);
+    const unhealthy = !slotHealthy(slot, now);
+    if (unhealthy) unhealthyIds.add(slot.id);
+    if (!node) continue;
+    node.total++;
+    node.active += slot.activeCount;
+    if (unhealthy) node.unhealthy++;
+  }
+  const ready = new Set(state.nodes.filter(n => n.status === 'online' &&
+    nodes.get(n.id)!.active < n.maxConcurrency).map(n => n.id));
+  for (const slot of state.slots) {
+    if (ready.has(slot.nodeId) && slotAvailable(slot, now)) {
+      availableIds.add(slot.id);
+      nodes.get(slot.nodeId)!.available++;
+    }
+  }
+  return { nodes, unhealthyIds, availableIds };
+}
+
+export function availableSlots(state: FleetStateOverview): AccountModelSlot[] {
+  const { availableIds } = summarizeSlots(state);
+  return state.slots.filter(slot => availableIds.has(slot.id));
+}
+
+export function accountIssue(slots: AccountModelSlot[], preferredAgent: AgentType | null, now = Date.now()): string {
+  if (!slots.length) return '未同步到账号，请在 Termexo 配置模型后同步';
+  const matching = slots.filter(s => !preferredAgent || s.agentType === preferredAgent);
+  if (!matching.length) return '未配置所选 Agent，请切换 Agent 或调整节点配置';
+  if (matching.some(s => slotAvailable(s, now))) return '';
+  if (matching.some(s => slotHealthy(s, now))) return '账号并发已满，请等待任务结束或切换节点';
+  if (matching.every(s => s.health === 'auth_expired')) return '账号需重新登录，请在 Termexo 登录后同步';
+  if (matching.every(s => s.health === 'rate_limited')) return '账号限流中，请稍后再试';
+  if (matching.every(s => s.health === 'disabled')) return '账号已禁用，请检查账号状态';
+  return '暂无可用账号，请检查登录和限流状态';
 }
 
 export function rankSlots(
-  state: FleetStateOverview, tier: DifficultyTier, mode: RoutingMode, target?: Target,
+  state: FleetStateOverview, tier: DifficultyTier, mode: RoutingMode, target?: Target, now = Date.now(),
 ): AccountModelSlot[] {
   const { nodes, snapshots, tasks, slots } = state;
   const origin = target && snapshots[target.nodeId]?.workspaces.find(w => w.id === target.workspaceId);
   if (target && !origin) return [];
-  const now = Date.now();
   const load = new Map<string, number>();
   for (const slot of slots) {
     load.set(slot.nodeId, (load.get(slot.nodeId) ?? 0) + slot.activeCount);
   }
   const candidates: { slot: AccountModelSlot; score: number }[] = [];
   for (const node of nodes) {
+    if (target?.pinNode && node.id !== target.nodeId) continue;
     const free = node.maxConcurrency - (load.get(node.id) ?? 0);
     if (node.status !== 'online' || free <= 0) continue;
     const snapshot = snapshots[node.id];
@@ -48,12 +100,10 @@ export function rankSlots(
       }
     }
     for (const slot of slots) {
-      if (slot.nodeId !== node.id || slot.activeCount >= Math.max(1, slot.maxConcurrency)) continue;
-      if (slot.health !== 'healthy' && !(slot.health === 'rate_limited'
-          && slot.cooldownUntilMs !== null && slot.cooldownUntilMs <= now)) continue;
+      if (slot.nodeId !== node.id || !slotAvailable(slot, now)) continue;
       if (target?.preferredAgent && slot.agentType !== target.preferredAgent) continue;
       if (target?.executionMode === 'terminal' && !snapshot.terminals.some(t =>
-        t.live && t.workspaceId === workspace?.id && ['IDLE', 'COMPLETED', 'WAITING_INPUT'].includes(t.status)
+        t.live && t.workspaceId === workspace?.id && ['IDLE', 'COMPLETED'].includes(t.status)
         && t.agentType.toLowerCase() === slot.agentType
         && (!t.model || !slot.modelName || t.model.toLowerCase() === slot.modelName.toLowerCase())
         && (t.accountProfileId ?? null) === slot.accountProfileId

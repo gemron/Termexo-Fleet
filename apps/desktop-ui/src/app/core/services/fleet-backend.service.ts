@@ -102,7 +102,7 @@ const PREVIEW_OVERVIEW: FleetStateOverview = {
           name: 'Claude · Planner',
           agentType: 'claude',
           model: 'claude-opus-4-6',
-          status: 'RUNNING',
+          status: 'COMPLETED',
           live: true,
           accountProfileId: 'acc-claude-pro',
         },
@@ -161,10 +161,19 @@ const PREVIEW_OVERVIEW: FleetStateOverview = {
           id: 'ws-termexo-mac',
           name: 'Termexo (macOS)',
           projectPath: '/Users/dev/Termexo',
-          terminalIds: [],
+          terminalIds: ['term-2'],
         },
       ],
-      terminals: [],
+      terminals: [{
+        id: 'term-2',
+        workspaceId: 'ws-termexo-mac',
+        name: 'Codex · macOS 回归验证',
+        agentType: 'codex',
+        model: 'gpt-5.4',
+        status: 'RUNNING',
+        live: true,
+        accountProfileId: 'acc-codex-1',
+      }],
       settings: { modelProfiles: [], accountProfiles: [], mcpProfiles: [] },
       syncedAtMs: Date.now(),
     },
@@ -201,7 +210,7 @@ const PREVIEW_OVERVIEW: FleetStateOverview = {
       costTier: 5,
       qualityTier: 5,
       maxConcurrency: 2,
-      activeCount: 1,
+      activeCount: 0,
       priority: 20,
       health: 'healthy',
       cooldownUntilMs: null,
@@ -495,8 +504,20 @@ const PREVIEW_OVERVIEW: FleetStateOverview = {
   mcpServerToken: 'tf_preview_token',
 };
 
+// Mirror the runtime's per-slot load when working with in-memory preview data.
+function withPreviewLoad(state: FleetStateOverview): FleetStateOverview {
+  const active = new Map<string, number>();
+  for (const task of state.tasks) {
+    const slot = task.assignedSlotId;
+    if (slot && ['running', 'queued', 'waiting_input', 'waiting_approval'].includes(task.status)) {
+      active.set(slot, (active.get(slot) ?? 0) + 1);
+    }
+  }
+  return { ...state, slots: state.slots.map(slot => ({ ...slot, activeCount: active.get(slot.id) ?? 0 })) };
+}
+
 function initialOverview(desktop: boolean): FleetStateOverview {
-  if (!desktop) return structuredClone(PREVIEW_OVERVIEW);
+  if (!desktop) return withPreviewLoad(structuredClone(PREVIEW_OVERVIEW));
   return {
     nodes: [], snapshots: {}, slots: [], missions: [], tasks: [], attention: [], executionRecords: [],
     notificationSettings: { ...PREVIEW_OVERVIEW.notificationSettings },
@@ -701,7 +722,9 @@ export class FleetBackendService {
     await this.refresh();
   }
 
-  async createMission(input: CreateMissionInput): Promise<[Mission, MissionTask]> {
+  async createMission(
+    input: CreateMissionInput, onGroupSaved?: (missionId: string) => void,
+  ): Promise<[Mission, MissionTask]> {
     this.busy.set(true);
     try {
       if (!this.desktop) {
@@ -713,9 +736,11 @@ export class FleetBackendService {
           goalPrompt: input.goalPrompt,
           nodeId: input.nodeId,
           workspaceId: input.workspaceId,
+          workspaceName: this.snapshots()[input.nodeId]?.workspaces.find(w => w.id === input.workspaceId)?.name,
           projectId: input.projectId,
           routingMode: input.routingMode,
           workflowTemplate: input.workflowTemplate,
+          collaborationTargets: input.collaborationTargets,
           requiredNodeTags: input.requiredNodeTags,
           guardrails: input.guardrails,
           fleetMcpProfileId: input.fleetMcpProfileId,
@@ -775,7 +800,30 @@ export class FleetBackendService {
         });
 
         let createdTasks: MissionTask[];
-        if (input.workflowTemplate === 'implement_verify_review') {
+        if (input.workflowTemplate === 'multi_node') {
+          const targets = input.collaborationTargets ?? [];
+          if (new Set(targets.map(t => t.nodeId)).size !== targets.length || targets.length < 2) {
+            throw new Error('请选择至少两台不同的机器');
+          }
+          createdTasks = targets.map((target, i) => {
+            const node = this.nodes().find(node => node.id === target.nodeId);
+            const ws = this.snapshots()[target.nodeId]?.workspaces.find(w => w.id === target.workspaceId);
+            const chosen = rankSlots(this.overview(), firstTier, input.routingMode, {
+              ...input, nodeId: target.nodeId, workspaceId: target.workspaceId, pinNode: true,
+            })[0];
+            if (!node || !ws || ws.projectPath !== target.projectPath || ws.name !== target.workspaceName || !chosen) {
+              throw new Error('目标机器或工作区已变化，请核对分工');
+            }
+            return {
+              ...mkTask(String(i), '[' + node.name + '] ' + input.title, 'worker', firstTier, [], input.autoDispatch),
+              description: [input.goalPrompt, target.instruction].filter(Boolean).join('\n\n'),
+              assignedNodeId: node.id, assignedWorkspaceId: ws.id,
+              assignedSlotId: chosen.id, assignedAgentType: chosen.agentType,
+              assignedModelName: chosen.modelName, assignedAccountProfileId: chosen.accountProfileId,
+              maxRetries: 0,
+            };
+          });
+        } else if (input.workflowTemplate === 'implement_verify_review') {
           const t1 = mkTask(
             '1',
             `[1/3 实现] ${input.title}`,
@@ -804,7 +852,7 @@ export class FleetBackendService {
           ];
         }
 
-        this.overview.update((state) => ({
+        this.overview.update((state) => withPreviewLoad({
           ...state,
           missions: [mission, ...state.missions],
           tasks: [...state.tasks, ...createdTasks],
@@ -819,12 +867,28 @@ export class FleetBackendService {
       let task = first;
       if (input.autoDispatch) {
         try {
-          task = await invoke<MissionTask>('dispatch_mission_task', { taskId: first.id });
+          if (input.workflowTemplate === 'multi_node') {
+            // Show the saved assignments before a slower worker acknowledges
+            // startup. Reading local state here does not start another node sync.
+            await this.refresh();
+            onGroupSaved?.(mission.id);
+            const progress = setInterval(() => void this.refresh(), 1200);
+            try {
+              await invoke<string[]>('advance_mission_dag', { missionId: mission.id });
+            } finally {
+              clearInterval(progress);
+            }
+          } else {
+            task = await invoke<MissionTask>('dispatch_mission_task', { taskId: first.id });
+          }
         } catch (err) {
           task = { ...first, lastError: errorText(err) };
         }
       }
       await this.refresh();
+      if (input.workflowTemplate === 'multi_node' && !task.lastError) {
+        task = this.tasks().find(item => item.id === first.id) ?? first;
+      }
       return [this.missions().find(m => m.id === mission.id) ?? mission, task];
     } finally {
       this.busy.set(false);
@@ -842,10 +906,12 @@ export class FleetBackendService {
         const target = this.tasks().find(t => t.id === taskId);
         if (!target) throw new Error('任务已不存在');
         const updated = preview(target);
-        this.overview.update(state => ({
+        this.overview.update(state => withPreviewLoad({
           ...state,
           missions: state.missions.map(m => m.id === target.missionId ? {
-            ...m, status: updated.status === 'cancelled' ? 'cancelled' : 'running',
+            ...m, status: updated.status === 'cancelled' && !state.tasks.some(t => t.id !== taskId
+              && t.missionId === m.id && ['running', 'queued', 'waiting_input', 'waiting_approval'].includes(t.status))
+              ? 'cancelled' : 'running',
           } : m),
           tasks: state.tasks.map(t => t.id === taskId ? updated : t),
         }));
@@ -888,9 +954,15 @@ export class FleetBackendService {
     }
   }
 
-  async replyTerminal(nodeId: string, terminalId: string, message: string): Promise<void> {
+  async replyTerminal(
+    nodeId: string, terminalId: string, message: string,
+    approval?: { expectedOutput: string; submit: boolean },
+  ): Promise<void> {
     if (!this.desktop) return;
-    await invoke('reply_node_terminal', { nodeId, terminalId, message, submit: true });
+    await invoke('reply_node_terminal', {
+      nodeId, terminalId, message,
+      submit: approval?.submit ?? true, expectedApproval: approval?.expectedOutput,
+    });
     await this.refresh();
   }
 

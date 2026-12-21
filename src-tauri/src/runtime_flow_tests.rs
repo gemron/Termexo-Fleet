@@ -7,9 +7,11 @@ use tokio::net::TcpListener;
 struct Mock {
     workspace: &'static str,
     creates: StdMutex<Vec<Value>>,
+    executions: StdMutex<u32>,
     board_reads: StdMutex<Vec<String>>,
     state: StdMutex<&'static str>,
     writes: StdMutex<u32>,
+    last_write: StdMutex<Value>,
     stops: StdMutex<u32>,
 }
 
@@ -35,7 +37,7 @@ async fn mcp(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Val
         json!({
             "id":task_id, "workspaceId":mock.workspace, "projectId":"p", "title":"audit",
             "stage":if execution_state == "idle" { "todo" } else { "executing" },
-            "executionState":execution_state, "promptDeliveryState":"delivered",
+            "executionState":if execution_state == "interrupted" { "waiting" } else { execution_state }, "promptDeliveryState":"delivered",
             "agentType":"codex", "modelName":"gpt-5.4", "terminalId":"term",
             "lastTerminalStatus": if execution_state == "waiting" { Some("RATE_LIMITED") } else { None },
             "outputTail": if execution_state == "completed" { Some("finished") } else { None }
@@ -43,28 +45,51 @@ async fn mcp(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Val
     };
     let payload = match body["params"]["name"].as_str().unwrap() {
         "workspace_list" => {
-            let workspace = json!({"id":mock.workspace,"name":"audit","projectPath":"D:/fleet-flow-test-no-repository","terminalIds":["term"]});
+            if status == "slow" {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            let path = if status == "moved" {
+                "D:/other"
+            } else {
+                "D:/fleet-flow-test-no-repository"
+            };
+            let workspace = json!({"id":mock.workspace,"name":"audit","projectPath":path,"terminalIds":["term"]});
             if mock.workspace == "remote-ws" {
                 json!([{"id":"unrelated","name":"unrelated repo","projectPath":"D:/unrelated","terminalIds":[]}, workspace])
             } else {
                 json!([workspace])
             }
         }
+        "settings_get" if status == "limited" => {
+            return Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                "isError":true,"content":[{"type":"text","text":"MCP access to this tool is disabled"}]
+            }}));
+        }
         "settings_get" => json!({"mcpProfiles":[{"id":"mcp-fleet","name":"Termexo Fleet"}]}),
         "terminal_list" => {
             json!([{"id":"term","workspaceId":mock.workspace,"name":"audit terminal",
             "agentType":"codex","status": match status {
-                "completed" => "COMPLETED", "stop-ok" => "STOPPED",
+                "completed" | "echo" | "answer" => "COMPLETED", "stop-ok" => "STOPPED",
                 "input" => "WAITING_INPUT", "approval" => "WAITING_APPROVAL", _ => "IDLE"
             },
             "model":"gpt-5.4","live":true}])
         }
         "terminal_write" => {
             *mock.writes.lock().unwrap() += 1;
+            *mock.last_write.lock().unwrap() = args.clone();
+            if status == "prompt-changes" {
+                *mock.state.lock().unwrap() = "approval";
+            }
             json!({})
         }
         "terminal_read" => {
-            json!({"data": if status == "waiting" { "rate limit exceeded" } else { "finished" }})
+            json!({"sequence": match status { "echo" => 2, "answer" => 3, _ => 1 }, "data": match status {
+                "waiting" => "rate limit exceeded",
+                "approval" => "review this command",
+                "echo" => "• Previous answer\nWorked for 3s\n› New task\n• Working (0s • esc to interrupt)\n› Ask Codex to do anything",
+                "answer" => "• Previous answer\nWorked for 3s\n› New task\n• Latest answer\nWorked for 2s\n› Ask Codex to do anything",
+                _ => "finished"
+            }})
         }
         "task_list" => {
             let ws = args["workspaceId"].as_str().unwrap();
@@ -75,17 +100,31 @@ async fn mcp(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Val
                     .unwrap()
                     .iter()
                     .enumerate()
-                    .map(|(i, _)| remote(&format!("t{}", i + 1), status))
+                    .map(|(i, request)| {
+                        let mut task = remote(&format!("t{}", i + 1), status);
+                        task["description"] = request["description"].clone();
+                        task
+                    })
                     .collect()
             } else {
                 vec![]
             };
-            json!({"workspaceId":ws,"projects":[{"id":"p","workspaceId":ws,"name":"audit","path":"D:/audit"}],"tasks":tasks})
+            let path = if status == "wrong-project" {
+                "D:/audit"
+            } else {
+                "D:/fleet-flow-test-no-repository"
+            };
+            json!({"workspaceId":ws,"projects":[{"id":"p","workspaceId":ws,"name":"audit","path":path}],"tasks":tasks})
         }
         "task_create" => {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let mut creates = mock.creates.lock().unwrap();
             creates.push(args.clone());
+            if status == "lost-create-response" {
+                return Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                    "isError":true,"content":[{"type":"text","text":"Response lost after create"}]
+                }}));
+            }
             remote(&format!("t{}", creates.len()), "idle")
         }
         "task_execute" if status == "idle" => {
@@ -93,7 +132,16 @@ async fn mcp(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Val
                 "isError":true,"content":[{"type":"text","text":"The worker did not start the task"}]
             }}));
         }
-        "task_execute" => remote(args["taskId"].as_str().unwrap(), "running"),
+        "task_execute" => {
+            *mock.executions.lock().unwrap() += 1;
+            if status == "lost-start-response" {
+                *mock.state.lock().unwrap() = "running";
+                return Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                    "isError":true,"content":[{"type":"text","text":"Start response lost"}]
+                }}));
+            }
+            remote(args["taskId"].as_str().unwrap(), "running")
+        }
         "task_stop" => {
             *mock.stops.lock().unwrap() += 1;
             if matches!(status, "stop-ok" | "waiting") {
@@ -114,6 +162,8 @@ fn runtime() -> Arc<FleetRuntime> {
     Arc::new(FleetRuntime {
         db: Arc::new(FleetDatabase::open(":memory:".into()).unwrap()),
         operations: Mutex::new(()),
+        node_sync: Mutex::new(HashMap::new()),
+        terminal_inputs: Default::default(),
         snapshots: RwLock::new(HashMap::new()),
         attention: RwLock::new(Vec::new()),
         token_cache: RwLock::new(HashMap::new()),
@@ -194,6 +244,7 @@ fn input(workflow: WorkflowTemplate, mode: ExecutionMode) -> CreateMissionInput 
         project_id: String::new(),
         routing_mode: RoutingMode::Balanced,
         workflow_template: workflow,
+        collaboration_targets: vec![],
         required_node_tags: vec![],
         execution_mode: mode,
         preferred_terminal_id: None,
@@ -216,6 +267,346 @@ fn task(runtime: &FleetRuntime, id: &str) -> MissionTask {
         .into_iter()
         .find(|t| t.id == id)
         .unwrap()
+}
+
+fn collaboration_input() -> CreateMissionInput {
+    let mut request = input(WorkflowTemplate::MultiNode, ExecutionMode::Task);
+    request.collaboration_targets = [
+        ("primary", "local-ws", "frontend"),
+        ("remote", "remote-ws", "backend"),
+    ]
+    .into_iter()
+    .map(|(node, workspace, instruction)| CollaborationTarget {
+        node_id: node.into(),
+        workspace_id: workspace.into(),
+        workspace_name: "audit".into(),
+        project_path: "D:/fleet-flow-test-no-repository".into(),
+        instruction: instruction.into(),
+    })
+    .collect();
+    request
+}
+
+#[tokio::test]
+async fn a_mission_saved_before_collaboration_keeps_its_original_workflow() {
+    let runtime = runtime();
+    add_node(&runtime, "primary", "local-ws").await;
+    let mut request = input(WorkflowTemplate::ImplementVerifyReview, ExecutionMode::Task);
+    request.auto_dispatch = false;
+    let (mission, _) = runtime.create_mission(request).await.unwrap();
+    let mut legacy = serde_json::to_value(&mission).unwrap();
+    assert!(legacy.get("collaborationTargets").is_none());
+    let restored: Mission = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(restored.collaboration_targets.is_empty());
+    assert_eq!(
+        restored.workflow_template,
+        WorkflowTemplate::ImplementVerifyReview
+    );
+    legacy.as_object_mut().unwrap().remove("workflowTemplate");
+    assert_eq!(
+        serde_json::from_value::<Mission>(legacy)
+            .unwrap()
+            .workflow_template,
+        WorkflowTemplate::Direct
+    );
+}
+
+#[tokio::test]
+async fn lost_execution_receipt_is_reconciled_without_sending_a_second_start() {
+    let runtime = runtime();
+    let a = add_node(&runtime, "primary", "local-ws").await;
+    let b = add_node(&runtime, "remote", "remote-ws").await;
+    *b.state.lock().unwrap() = "lost-start-response";
+    let (group, _) = runtime.create_mission(collaboration_input()).await.unwrap();
+    let queued = runtime
+        .mission_tasks(&group.id)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.status == TaskStatus::Queued)
+        .unwrap();
+    assert_eq!(queued.assigned_node_id.as_deref(), Some("remote"));
+    assert!(queued.termexo_task_id.is_some() && queued.last_error.is_some());
+    runtime.sync_all_nodes().await.unwrap();
+    assert_eq!(task(&runtime, &queued.id).status, TaskStatus::Running);
+    *a.state.lock().unwrap() = "completed";
+    *b.state.lock().unwrap() = "completed";
+    runtime.sync_all_nodes().await.unwrap();
+    assert_eq!(
+        mission(&runtime, &group.id).status,
+        MissionStatus::Completed
+    );
+    assert!(task(&runtime, &queued.id).last_error.is_none());
+    for node in [a, b] {
+        assert_eq!(node.creates.lock().unwrap().len(), 1);
+        assert_eq!(*node.executions.lock().unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn multi_node_dispatches_exactly_once_and_reconciles_both_workers() {
+    let runtime = runtime();
+    let a = add_node(&runtime, "primary", "local-ws").await;
+    let b = add_node(&runtime, "remote", "remote-ws").await;
+    let (mission, _) = runtime.create_mission(collaboration_input()).await.unwrap();
+    assert_eq!(mission.status, MissionStatus::Running);
+    for (mock, own, other) in [(&a, "frontend", "backend"), (&b, "backend", "frontend")] {
+        let creates = mock.creates.lock().unwrap();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["workspaceId"], mock.workspace);
+        let description = creates[0]["description"].as_str().unwrap();
+        assert!(description.contains(own));
+        assert!(!description.contains(other) && !description.contains("parent_token"));
+    }
+    *a.state.lock().unwrap() = "completed";
+    runtime.sync_all_nodes().await.unwrap();
+    assert_eq!(
+        self::mission(&runtime, &mission.id).status,
+        MissionStatus::Running
+    );
+    *b.state.lock().unwrap() = "completed";
+    runtime.sync_all_nodes().await.unwrap();
+    assert_eq!(
+        self::mission(&runtime, &mission.id).status,
+        MissionStatus::Completed
+    );
+    assert!(runtime
+        .db
+        .list_slots()
+        .unwrap()
+        .iter()
+        .all(|slot| slot.active_count == 0));
+    assert!(runtime
+        .advance_mission_dag(&mission.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(a.creates.lock().unwrap().len(), 1);
+    assert_eq!(b.creates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stale_or_duplicate_target_never_creates_a_partial_group() {
+    let runtime = runtime();
+    let a = add_node(&runtime, "primary", "local-ws").await;
+    let b = add_node(&runtime, "remote", "remote-ws").await;
+    for change in 0..6 {
+        let mut request = collaboration_input();
+        match change {
+            0 => request.collaboration_targets.truncate(1),
+            1 => request.collaboration_targets[1] = request.collaboration_targets[0].clone(),
+            2 => request.collaboration_targets[1].project_path = "D:/unrelated".into(),
+            3 => request.required_node_tags = vec!["remote".into()],
+            4 => request.guardrails.max_concurrency = 1,
+            _ => request.execution_mode = ExecutionMode::Terminal,
+        }
+        assert!(runtime.create_mission(request).await.is_err());
+    }
+    assert!(runtime.db.list_missions().unwrap().is_empty());
+    assert!(a.creates.lock().unwrap().is_empty() && b.creates.lock().unwrap().is_empty());
+    let endpoint = runtime.db.list_nodes().unwrap()[0]
+        .endpoint
+        .replace("127.0.0.1", "localhost");
+    assert!(runtime
+        .check_node_endpoint("third", &format!("{endpoint}/"))
+        .is_err());
+}
+
+#[tokio::test]
+async fn moved_or_unavailable_project_stays_pinned_and_never_replays_on_refresh() {
+    let runtime = runtime();
+    let a = add_node(&runtime, "primary", "local-ws").await;
+    let b = add_node(&runtime, "remote", "remote-ws").await;
+    *b.state.lock().unwrap() = "moved";
+    let (group, _) = runtime.create_mission(collaboration_input()).await.unwrap();
+    let pending = runtime
+        .mission_tasks(&group.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.status == TaskStatus::Pending)
+        .unwrap();
+    assert_eq!(pending.assigned_node_id.as_deref(), Some("remote"));
+    assert!(pending.last_error.as_deref().unwrap().contains("路径"));
+    *b.state.lock().unwrap() = "wrong-project";
+    assert!(runtime.dispatch_task(&pending.id).await.is_err());
+    *b.state.lock().unwrap() = "limited";
+    runtime.sync_all_nodes().await.unwrap();
+    assert!(runtime.dispatch_task(&pending.id).await.is_err());
+    *b.state.lock().unwrap() = "running";
+    runtime.sync_all_nodes().await.unwrap();
+    assert!(b.creates.lock().unwrap().is_empty());
+    runtime.dispatch_task(&pending.id).await.unwrap();
+    assert_eq!(a.creates.lock().unwrap().len(), 1);
+    assert_eq!(b.creates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn recovery_finds_the_existing_card_when_the_create_response_was_lost() {
+    let runtime = runtime();
+    let a = add_node(&runtime, "primary", "local-ws").await;
+    let b = add_node(&runtime, "remote", "remote-ws").await;
+    *b.state.lock().unwrap() = "lost-create-response";
+    let (group, _) = runtime.create_mission(collaboration_input()).await.unwrap();
+    let pending = runtime
+        .mission_tasks(&group.id)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.status == TaskStatus::Pending)
+        .unwrap();
+    assert!(pending.termexo_task_id.is_none());
+    *b.state.lock().unwrap() = "idle";
+    assert!(runtime.dispatch_task(&pending.id).await.is_err());
+    let recovered = task(&runtime, &pending.id);
+    assert_eq!(recovered.termexo_task_id.as_deref(), Some("t1"));
+    runtime.sync_all_nodes().await.unwrap();
+    *b.state.lock().unwrap() = "running";
+    runtime.dispatch_task(&pending.id).await.unwrap();
+    assert_eq!(b.creates.lock().unwrap().len(), 1);
+    assert_eq!(a.creates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn partial_execute_failure_can_resume_the_same_board_card_without_repeating_other_nodes() {
+    let runtime = runtime();
+    let a = add_node(&runtime, "primary", "local-ws").await;
+    let b = add_node(&runtime, "remote", "remote-ws").await;
+    *b.state.lock().unwrap() = "idle";
+    let (group, _) = runtime.create_mission(collaboration_input()).await.unwrap();
+    runtime.sync_all_nodes().await.unwrap();
+    let pending = runtime
+        .mission_tasks(&group.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.status == TaskStatus::Pending)
+        .unwrap();
+    assert!(pending.last_error.is_some());
+    *b.state.lock().unwrap() = "running";
+    let resumed = runtime.dispatch_task(&pending.id).await.unwrap();
+    assert_eq!(resumed.termexo_task_id, pending.termexo_task_id);
+    assert_eq!(a.creates.lock().unwrap().len(), 1);
+    assert_eq!(b.creates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_limited_node_reports_why_and_recovers_without_losing_the_workspace() {
+    let runtime = runtime();
+    let a = add_node(&runtime, "primary", "local-ws").await;
+    *a.state.lock().unwrap() = "limited";
+    let node = runtime.sync_node("primary").await.unwrap();
+    assert_eq!(node.status, NodeStatus::Degraded);
+    let probe = runtime
+        .probe_saved_node(&node.id, &node.endpoint, false)
+        .await
+        .unwrap();
+    assert!(probe.reachable && !probe.supports_account_routing);
+    assert!(probe.error.unwrap().contains("设置"));
+    assert_eq!(runtime.snapshots.read().await[&node.id].workspaces.len(), 1);
+    *a.state.lock().unwrap() = "running";
+    let node = runtime.sync_node("primary").await.unwrap();
+    assert!(node.last_error.is_none() && node.status == NodeStatus::Online);
+}
+
+#[tokio::test]
+async fn a_slow_worker_does_not_lock_the_entire_fleet() {
+    let runtime = runtime();
+    let slow = add_node(&runtime, "primary", "local-ws").await;
+    add_node(&runtime, "remote", "remote-ws").await;
+    *slow.state.lock().unwrap() = "slow";
+    let syncing = runtime.clone();
+    let job = tokio::spawn(async move { syncing.sync_node("primary").await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::timeout(Duration::from_millis(450), runtime.sync_node("remote"))
+        .await
+        .expect("fast node was blocked by the other worker")
+        .unwrap();
+    job.await.unwrap().unwrap();
+}
+
+#[test]
+fn results_prefer_a_complete_answer_and_do_not_copy_the_parent_token() {
+    let text = "› instructions\n  parent_token: SECRET\n• Finished the review\n  All tests pass\n\nWorked for 3s • 12:01\n› Ask Codex to do anything\n← for agents";
+    assert_eq!(
+        task_summary(
+            Some(&AgentType::Codex),
+            Some("noisy tail"),
+            Some(text),
+            "SECRET"
+        ),
+        Some("Finished the review\n  All tests pass".into())
+    );
+    assert_eq!(
+        task_summary(None, Some("result SECRET"), None, "SECRET"),
+        Some("result [已隐藏]".into())
+    );
+}
+
+#[test]
+fn refreshing_default_models_tracks_sign_in_and_keeps_tuning_and_reservations() {
+    let runtime = runtime();
+    let settings = |auth: bool| {
+        serde_json::from_value::<TermexoSettingsSnapshot>(json!({
+        "modelProfiles":[{"id":"default","name":"Codex","provider":"openai","isDefault":true,
+            "hasCredential":false,"codexEnabled":true,"claudeEnabled":false,"codexModel":""}],
+        "accountProfiles":[{"id":"system","name":"CLI","agentType":"codex","authenticated":auth,"isDefault":true}]
+    })).unwrap()
+    };
+    let out = settings(false);
+    let signed_in = settings(true);
+    runtime.sync_slots_from_settings("a", &out, None).unwrap();
+    let mut slot = runtime.db.list_slots().unwrap().pop().unwrap();
+    assert_eq!(slot.health, SlotHealth::AuthExpired);
+    assert!(slot.model_name.is_empty());
+    slot.priority = 55;
+    slot.active_count = 1;
+    slot.model_name = "codex".into();
+    runtime.db.save_slot(&slot).unwrap();
+    runtime
+        .sync_slots_from_settings("a", &signed_in, Some(&out))
+        .unwrap();
+    let slot = runtime.db.list_slots().unwrap().pop().unwrap();
+    assert_eq!(slot.health, SlotHealth::Healthy);
+    assert!(slot.model_name.is_empty() && slot.priority == 55 && slot.active_count == 1);
+    runtime
+        .sync_slots_from_settings("a", &TermexoSettingsSnapshot::default(), Some(&signed_in))
+        .unwrap();
+    assert_eq!(
+        runtime.db.list_slots().unwrap()[0].health,
+        SlotHealth::Disabled
+    );
+    runtime
+        .sync_slots_from_settings("a", &signed_in, Some(&TermexoSettingsSnapshot::default()))
+        .unwrap();
+    let mut restored = runtime.db.list_slots().unwrap().pop().unwrap();
+    assert_eq!(restored.health, SlotHealth::Healthy);
+    assert_eq!((restored.priority, restored.active_count), (55, 1));
+    restored.health = SlotHealth::RateLimited;
+    restored.cooldown_until_ms = Some(now_ms() - 1);
+    runtime.db.save_slot(&restored).unwrap();
+    runtime
+        .sync_slots_from_settings("a", &signed_in, Some(&signed_in))
+        .unwrap();
+    assert_eq!(
+        runtime.db.list_slots().unwrap()[0].health,
+        SlotHealth::Healthy
+    );
+    let mut custom = out.clone();
+    custom.model_profiles[0].has_credential = true;
+    restored.health = SlotHealth::AuthExpired;
+    restored.cooldown_until_ms = None;
+    runtime.db.save_slot(&restored).unwrap();
+    runtime
+        .sync_slots_from_settings("a", &custom, Some(&custom))
+        .unwrap();
+    assert_eq!(
+        runtime.db.list_slots().unwrap()[0].health,
+        SlotHealth::AuthExpired
+    );
+    runtime
+        .sync_slots_from_settings("a", &custom, Some(&out))
+        .unwrap();
+    assert_eq!(
+        runtime.db.list_slots().unwrap()[0].health,
+        SlotHealth::Healthy
+    );
 }
 
 fn mission(runtime: &FleetRuntime, id: &str) -> Mission {
@@ -254,9 +645,97 @@ async fn probe_reuses_saved_token_only_for_original_endpoint() {
     let runtime = runtime();
     add_node(&runtime, "primary", "local-ws").await;
     let node = runtime.db.list_nodes().unwrap().pop().unwrap();
-    let probe = runtime.probe_saved_node(&node.id, &node.endpoint, false).await.unwrap();
+    let probe = runtime
+        .probe_saved_node(&node.id, &node.endpoint, false)
+        .await
+        .unwrap();
     assert!(probe.reachable);
-    assert!(runtime.probe_saved_node(&node.id, "http://localhost:7421", false).await.is_err());
+    assert!(runtime
+        .probe_saved_node(&node.id, "http://localhost:7421", false)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_new_approval_interrupts_a_paste_before_enter() {
+    let runtime = runtime();
+    let node = add_node(&runtime, "primary", "ws").await;
+    *node.state.lock().unwrap() = "prompt-changes";
+    let error = runtime
+        .reply_terminal("primary", "term", "hello", true, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("未发送回车"));
+    assert_eq!(*node.writes.lock().unwrap(), 1);
+    assert_eq!(
+        *node.last_write.lock().unwrap(),
+        json!({"terminalId":"term","data":"\x1b[200~hello\x1b[201~","submit":false})
+    );
+}
+
+#[tokio::test]
+async fn interrupted_task_stays_actionable_until_the_remote_board_resumes() {
+    let runtime = runtime();
+    let node = add_node(&runtime, "primary", "local-ws").await;
+    let (_, launched) = runtime
+        .create_mission(input(WorkflowTemplate::Direct, ExecutionMode::Task))
+        .await
+        .unwrap();
+    *node.state.lock().unwrap() = "interrupted";
+    runtime.sync_all_nodes().await.unwrap();
+    let items = runtime.attention.read().await.clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].mission_task_id.as_ref(), Some(&launched.id));
+    assert_eq!(items[0].kind, AttentionKind::WaitingInput);
+    *node.state.lock().unwrap() = "completed";
+    runtime.sync_all_nodes().await.unwrap();
+    assert!(runtime.attention.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_reviewed_terminal_prompt_accepts_an_approval_key() {
+    let runtime = runtime();
+    let node = add_node(&runtime, "primary", "ws").await;
+    *node.state.lock().unwrap() = "approval";
+    let prompt = Some("review this command");
+    for (message, expected) in [
+        ("continue", None),
+        ("y", Some("old prompt")),
+        ("y", Some("")),
+    ] {
+        assert!(runtime
+            .reply_terminal("primary", "term", message, true, expected)
+            .await
+            .is_err());
+    }
+    assert_eq!(*node.writes.lock().unwrap(), 0);
+    runtime
+        .reply_terminal("primary", "term", "\u{1b}", false, prompt)
+        .await
+        .unwrap();
+    assert_eq!(
+        *node.last_write.lock().unwrap(),
+        json!({"terminalId":"term","data":"\u{1b}","submit":false})
+    );
+    *node.state.lock().unwrap() = "input";
+    assert!(runtime
+        .reply_terminal("primary", "term", "y", false, prompt)
+        .await
+        .is_err());
+    assert!(runtime
+        .reply_terminal("primary", "gone", "hello", true, None)
+        .await
+        .is_err());
+    assert_eq!(*node.writes.lock().unwrap(), 1);
+    runtime
+        .reply_terminal("primary", "term", "hello", true, None)
+        .await
+        .unwrap();
+    assert_eq!(*node.writes.lock().unwrap(), 3);
+    assert_eq!(
+        *node.last_write.lock().unwrap(),
+        json!({"terminalId":"term","data":"\r","submit":false})
+    );
 }
 
 #[tokio::test]
@@ -305,6 +784,29 @@ async fn a_failed_launch_reuses_the_created_remote_task() {
 }
 
 #[tokio::test]
+async fn prompt_echo_in_a_completed_terminal_cannot_finish_the_next_task() {
+    let runtime = runtime();
+    let node = add_node(&runtime, "primary", "local-ws").await;
+    *node.state.lock().unwrap() = "completed";
+    let (_, mut created) = runtime
+        .create_mission(input(WorkflowTemplate::Direct, ExecutionMode::Terminal))
+        .await
+        .unwrap();
+    created.updated_at_ms -= 3000;
+    runtime.db.save_task(&created).unwrap();
+    *node.state.lock().unwrap() = "echo";
+    runtime.sync_all_nodes().await.unwrap();
+    assert_eq!(task(&runtime, &created.id).status, TaskStatus::Running);
+    assert_eq!(runtime.db.list_slots().unwrap()[0].active_count, 1);
+    *node.state.lock().unwrap() = "answer";
+    runtime.sync_all_nodes().await.unwrap();
+    let finished = task(&runtime, &created.id);
+    assert_eq!(finished.status, TaskStatus::Completed);
+    assert_eq!(finished.result_summary.as_deref(), Some("Latest answer"));
+    assert_eq!(runtime.db.list_slots().unwrap()[0].active_count, 0);
+}
+
+#[tokio::test]
 async fn completed_terminal_track_should_release_slot() {
     let runtime = runtime();
     let mock = add_node(&runtime, "primary", "local-ws").await;
@@ -312,7 +814,7 @@ async fn completed_terminal_track_should_release_slot() {
         .create_mission(input(WorkflowTemplate::Direct, ExecutionMode::Terminal))
         .await
         .unwrap();
-    assert_eq!(*mock.writes.lock().unwrap(), 1);
+    assert_eq!(*mock.writes.lock().unwrap(), 2);
     *mock.state.lock().unwrap() = "completed";
     runtime.sync_all_nodes().await.unwrap();
     assert_eq!(

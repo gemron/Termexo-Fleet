@@ -14,21 +14,27 @@ use fleet_orchestrator::{
     validate_dag_acyclic,
 };
 use fleet_protocol::{
-    AccountModelSlot, AgentType, AnalyticsBucket, AttentionItem, AttentionKind, DifficultyTier,
-    ExecutionMode, ExecutionRecord, FleetAnalytics, FleetNode, GuardrailPolicy, Mission,
-    MissionStatus, MissionTask, NodeLiveSnapshot, NodeProbeResult, NodeStatus,
-    NotificationSettings, PlannedDagStep, RoutingMode, SlotHealth, TaskRole, TaskStatus,
-    TermexoSettingsSnapshot, TermexoTerminalSummary, TermexoWorkspaceSummary, TransportType,
-    WorkflowTemplate,
+    AccountModelSlot, AgentType, AnalyticsBucket, AttentionItem, AttentionKind,
+    CollaborationTarget, DifficultyTier, ExecutionMode, ExecutionRecord, FleetAnalytics, FleetNode,
+    GuardrailPolicy, Mission, MissionStatus, MissionTask, NodeLiveSnapshot, NodeProbeResult,
+    NodeStatus, NotificationSettings, PlannedDagStep, RoutingMode, SlotHealth, TaskRole,
+    TaskStatus, TermexoSettingsSnapshot, TermexoTerminalSummary, TermexoWorkspaceSummary,
+    TransportType, WorkflowTemplate,
 };
 use fleet_router::{
     evaluate_difficulty, infer_model_family, select_slot_across_fleet, RouteRequest,
 };
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::storage::{delete_secret, load_secret, save_secret, FleetDatabase};
+
+mod collaboration;
+mod sync;
+mod terminal;
+use collaboration::{endpoint_key, same_project, target_matches};
 
 const DEFAULT_FLEET_MCP_PORT: u16 = 7425;
 const RATE_LIMIT_COOLDOWN_MS: i64 = 5 * 60 * 1000;
@@ -87,6 +93,8 @@ pub struct CreateMissionInput {
     #[serde(default)]
     pub workflow_template: WorkflowTemplate,
     #[serde(default)]
+    pub collaboration_targets: Vec<CollaborationTarget>,
+    #[serde(default)]
     pub required_node_tags: Vec<String>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
@@ -102,6 +110,8 @@ pub struct CreateMissionInput {
 pub struct FleetRuntime {
     pub db: Arc<FleetDatabase>,
     operations: Mutex<()>,
+    node_sync: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    terminal_inputs: terminal::InputLocks,
     snapshots: RwLock<HashMap<String, NodeLiveSnapshot>>,
     attention: RwLock<Vec<AttentionItem>>,
     token_cache: RwLock<HashMap<String, String>>,
@@ -123,6 +133,8 @@ impl FleetRuntime {
         Ok(Arc::new(Self {
             db,
             operations: Mutex::new(()),
+            node_sync: Mutex::new(HashMap::new()),
+            terminal_inputs: Default::default(),
             snapshots: RwLock::new(HashMap::new()),
             attention: RwLock::new(Vec::new()),
             token_cache: RwLock::new(HashMap::new()),
@@ -303,7 +315,6 @@ impl FleetRuntime {
     }
 
     pub async fn upsert_node(&self, input: UpsertNodeInput) -> Result<FleetNode, String> {
-        let _operation = self.operations.lock().await;
         let id = input
             .id
             .filter(|v| !v.trim().is_empty())
@@ -312,6 +323,8 @@ impl FleetRuntime {
         if endpoint.is_empty() {
             return Err("Node MCP endpoint is required".into());
         }
+        let _sync = self.lock_node_sync(&id).await;
+        self.check_node_endpoint(&id, &endpoint)?;
         let node = FleetNode {
             id: id.clone(),
             name: if input.name.trim().is_empty() {
@@ -340,18 +353,18 @@ impl FleetRuntime {
             self.saved_node(&node.id, &node.endpoint)?;
             self.client_for_node(&node).await?
         };
-        let workspaces = client
-            .workspace_list()
-            .await
-            .map_err(|error| error.to_string())?;
+        let readings = self.observe_node(&node, &client, true).await?;
+        let _operation = self.operations.lock().await;
+        self.check_node_endpoint(&id, &node.endpoint)?;
         if let Some(token) = token {
             save_secret(&node_token_key(&id), token)?;
             self.token_cache.write().await.insert(id, token.to_owned());
         }
-        self.sync_connected_node(node, &client, workspaces).await
+        self.sync_connected_node(node, &client, readings).await
     }
 
     pub async fn remove_node(&self, node_id: &str) -> Result<(), String> {
+        let _sync = self.lock_node_sync(node_id).await;
         let _operation = self.operations.lock().await;
         if self.db.list_tasks()?.iter().any(|task| {
             task.assigned_node_id.as_deref() == Some(node_id) && task.status.is_active()
@@ -363,88 +376,6 @@ impl FleetRuntime {
         self.token_cache.write().await.remove(node_id);
         self.snapshots.write().await.remove(node_id);
         self.attention.write().await.retain(|item| item.node_id != node_id);
-        Ok(())
-    }
-
-    pub async fn sync_node(&self, node_id: &str) -> Result<FleetNode, String> {
-        let _operation = self.operations.lock().await;
-        self.sync_node_locked(node_id).await
-    }
-
-    async fn sync_node_locked(&self, node_id: &str) -> Result<FleetNode, String> {
-        let mut node = self
-            .db
-            .list_nodes()?
-            .into_iter()
-            .find(|n| n.id == node_id)
-            .ok_or_else(|| format!("Node not found: {node_id}"))?;
-
-        let client = match self.client_for_node(&node).await {
-            Ok(client) => client,
-            Err(error) => {
-                node.status = NodeStatus::Offline;
-                node.last_error = Some(error.clone());
-                self.db.save_node(&node)?;
-                return Err(error);
-            }
-        };
-
-        let workspaces = match client.workspace_list().await {
-            Ok(list) => list,
-            Err(error) => {
-                node.status = NodeStatus::Offline;
-                node.last_error = Some(error.to_string());
-                self.db.save_node(&node)?;
-                return Err(error.to_string());
-            }
-        };
-        self.sync_connected_node(node, &client, workspaces).await
-    }
-
-    async fn sync_connected_node(
-        &self,
-        mut node: FleetNode,
-        client: &TermexoMcpClient,
-        workspaces: Vec<TermexoWorkspaceSummary>,
-    ) -> Result<FleetNode, String> {
-        let terminals = client.terminal_list(None).await.unwrap_or_default();
-        let settings = client.settings_get().await.unwrap_or_default();
-        let now = now_ms();
-
-        node.status = NodeStatus::Online;
-        node.last_heartbeat_ms = Some(now);
-        node.last_error = None;
-        self.db.save_node(&node)?;
-
-        self.sync_slots_from_settings(&node.id, &settings)?;
-        self.sync_running_tasks(&node, client, &workspaces, &terminals)
-            .await?;
-
-        let snapshot = NodeLiveSnapshot {
-            node_id: node.id.clone(),
-            workspaces,
-            terminals,
-            settings,
-            synced_at_ms: now,
-        };
-        self.snapshots
-            .write()
-            .await
-            .insert(node.id.clone(), snapshot);
-        Ok(node)
-    }
-
-    pub async fn sync_all_nodes(&self) -> Result<(), String> {
-        let nodes = self.db.list_nodes()?;
-        for node in nodes {
-            let _ = self.sync_node(&node.id).await;
-        }
-        let missions = self.db.list_missions()?;
-        for mission in missions {
-            if mission.status == MissionStatus::Running {
-                let _ = self.advance_mission_dag(&mission.id).await;
-            }
-        }
         Ok(())
     }
 
@@ -480,8 +411,19 @@ impl FleetRuntime {
         Ok(slot)
     }
 
-    pub async fn create_mission(&self, input: CreateMissionInput) -> Result<(Mission, MissionTask), String> {
+    pub async fn create_mission(
+        &self,
+        input: CreateMissionInput,
+    ) -> Result<(Mission, MissionTask), String> {
         let _operation = self.operations.lock().await;
+        if input.workflow_template == WorkflowTemplate::MultiNode {
+            if input.execution_mode != ExecutionMode::Task || input.preferred_terminal_id.is_some()
+            {
+                return Err("多机协作使用各节点的任务看板，请切换执行方式".into());
+            }
+        } else if !input.collaboration_targets.is_empty() {
+            return Err("仅多机协作可以指定多个执行节点".into());
+        }
         if input.workflow_template == WorkflowTemplate::PlannerDag
             && input.execution_mode == ExecutionMode::Terminal
         {
@@ -498,7 +440,7 @@ impl FleetRuntime {
                 true,
             ),
         };
-        let mission = Mission {
+        let mut mission = Mission {
             id: mission_id.clone(),
             title: input.title.trim().to_owned(),
             goal_prompt: input.goal_prompt.trim().to_owned(),
@@ -519,6 +461,7 @@ impl FleetRuntime {
             project_id: input.project_id.clone(),
             routing_mode: input.routing_mode,
             workflow_template: input.workflow_template,
+            collaboration_targets: input.collaboration_targets,
             required_node_tags: input.required_node_tags.clone(),
             guardrails: input.guardrails,
             fleet_mcp_profile_id: input.fleet_mcp_profile_id.filter(|v| !v.trim().is_empty()),
@@ -528,6 +471,19 @@ impl FleetRuntime {
         };
 
         let created_tasks = match input.workflow_template {
+            WorkflowTemplate::MultiNode => {
+                // Each selected worker runs a single, explicit assignment.
+                mission.guardrails.max_depth = 0;
+                mission.guardrails.isolate_worktree_by_default = false;
+                mission.fleet_mcp_profile_id = None;
+                self.collaboration_tasks(
+                    &mission,
+                    base_difficulty,
+                    auto_difficulty,
+                    input.preferred_agent,
+                )
+                .await?
+            }
             WorkflowTemplate::Direct => vec![new_mission_task(
                 &mission,
                 None,
@@ -629,7 +585,12 @@ impl FleetRuntime {
 
         let entry_task_id = created_tasks[0].id.clone();
         if input.auto_dispatch {
-            let dispatched = self.dispatch_task_locked(&entry_task_id).await?;
+            let dispatched = if mission.workflow_template == WorkflowTemplate::MultiNode {
+                self.advance_mission_dag_locked(&mission_id).await?;
+                self.task_by_id(&entry_task_id)?
+            } else {
+                self.dispatch_task_locked(&entry_task_id).await?
+            };
             let updated_mission = self
                 .db
                 .list_missions()?
@@ -652,9 +613,26 @@ impl FleetRuntime {
     async fn advance_mission_dag_locked(&self, mission_id: &str) -> Result<Vec<String>, String> {
         let tasks = self.mission_tasks(mission_id)?;
         let mut dispatched = Vec::new();
-        for id in find_ready_dag_tasks(&tasks) {
-            if self.dispatch_task_locked(&id).await.is_ok() {
-                dispatched.push(id);
+        let ready = find_ready_dag_tasks(&tasks);
+        let parallel = self.db.list_missions()?.into_iter().any(|mission| {
+            mission.id == mission_id && mission.workflow_template == WorkflowTemplate::MultiNode
+        });
+        if parallel {
+            // A validated group has one independent root per distinct node and slot.
+            // Keep the operation lock until every reservation has been committed.
+            let mut starts = stream::iter(ready)
+                .map(|id| async move { self.dispatch_task_locked(&id).await.map(|task| task.id) })
+                .buffer_unordered(8);
+            while let Some(result) = starts.next().await {
+                if let Ok(id) = result {
+                    dispatched.push(id);
+                }
+            }
+        } else {
+            for id in ready {
+                if self.dispatch_task_locked(&id).await.is_ok() {
+                    dispatched.push(id);
+                }
             }
         }
         self.reconcile_mission(mission_id).await?;
@@ -939,8 +917,13 @@ impl FleetRuntime {
                 ))
             });
         }
+        let target = collaboration::pinned_target(mission, task)?.cloned();
         if task.auto_difficulty {
-            task.difficulty = evaluate_difficulty(&task.title, &task.description, task.retry_count);
+            task.difficulty = if target.is_some() {
+                evaluate_difficulty(&mission.title, &mission.goal_prompt, task.retry_count)
+            } else {
+                evaluate_difficulty(&task.title, &task.description, task.retry_count)
+            };
         }
 
         let mut nodes = self.db.list_nodes()?;
@@ -952,6 +935,13 @@ impl FleetRuntime {
         };
         let mut workspaces = HashMap::new();
         let resume_created = task.termexo_task_id.is_some() && task.assigned_workspace_id.is_some();
+        if let Some(target) = &target {
+            nodes.retain(|node| node.id == target.node_id);
+            let node = nodes.first().ok_or("原协作节点已移除，未转发到其他节点")?;
+            if node.status != NodeStatus::Online {
+                return Err(format!("{} 暂不可用，请检查权限或连接后重试", node.name));
+            }
+        }
         {
             let snapshots = self.snapshots.read().await;
             let origin = snapshots.get(&mission.node_id).and_then(|snapshot| {
@@ -979,7 +969,12 @@ impl FleetRuntime {
                 let Some(snapshot) = snapshots.get(&node.id) else {
                     return false;
                 };
-                let workspace = if resume_created {
+                let workspace = if let Some(target) = &target {
+                    snapshot
+                        .workspaces
+                        .iter()
+                        .find(|ws| target_matches(target, ws))
+                } else if resume_created {
                     snapshot
                         .workspaces
                         .iter()
@@ -1009,6 +1004,9 @@ impl FleetRuntime {
         }
 
         if nodes.is_empty() {
+            if target.is_some() {
+                return Err("协作工作区已移除或路径变化，请重新选择项目".into());
+            }
             return Err(if task.isolate_worktree || task.worktree_path.is_some() {
                 "No local Termexo node can provide the requested workspace and Worktree isolation"
                     .into()
@@ -1056,6 +1054,13 @@ impl FleetRuntime {
             .get(&decision.node_id)
             .ok_or("Assigned workspace is unavailable")?;
         let client = self.client_for_node(node).await?;
+        if let Some(target) = &target {
+            // The worker may have changed its workspace since the last UI refresh.
+            let current = client.workspace_list().await.map_err(|e| e.to_string())?;
+            if !current.iter().any(|ws| target_matches(target, ws)) {
+                return Err(format!("{} 的工作区或路径已变化，已暂停下发", node.name));
+            }
+        }
         let slot = slots
             .iter_mut()
             .find(|slot| slot.id == decision.slot_id)
@@ -1069,7 +1074,7 @@ impl FleetRuntime {
         task.assigned_account_profile_id = decision.account_profile_id;
         task.routing_reason = Some(decision.reason);
         let upstream = build_upstream_handoff(task, tasks);
-        let description = build_fleet_task_description(
+        let mut description = build_fleet_task_description(
             &task.description,
             &mission.id,
             &task.id,
@@ -1079,6 +1084,11 @@ impl FleetRuntime {
             mission.guardrails.max_depth,
             upstream.as_deref(),
         );
+        if target.is_some() {
+            // A new retry after a confirmed failure gets a fresh attempt. Recover
+            // the same attempt if the connection dropped after task_create.
+            description = format!("{}\n{description}", collaboration::assignment_marker(task));
+        }
 
         if task.execution_mode == ExecutionMode::Terminal {
             let live = client
@@ -1098,22 +1108,20 @@ impl FleetRuntime {
                 .ok_or(
                     "No matching live Termexo terminal found for this account, model and workspace",
                 )?;
+            let _input = self.terminal_inputs.acquire(&node.id, &terminal.id).await?;
             task.terminal_initial_status = Some(terminal.status.clone());
             task.terminal_start_sequence = client
                 .terminal_read(&terminal.id, Some(1))
                 .await
                 .ok()
                 .map(|output| output.sequence);
-            client
-                .terminal_write(&terminal.id, &description, true)
-                .await
-                .map_err(|error| error.to_string())?;
+            terminal::send_prompt(&client, terminal, &description).await?;
             task.termexo_terminal_id = Some(terminal.id.clone());
             self.reserve_task(task, mission, slot, TaskStatus::Running)?;
             return Ok(());
         }
 
-        let remote_id = if resume_created {
+        let remote_id = if resume_created && target.is_none() {
             task.termexo_task_id
                 .clone()
                 .ok_or("Missing queued remote task")?
@@ -1122,7 +1130,13 @@ impl FleetRuntime {
                 .task_list(&workspace.id)
                 .await
                 .map_err(|error| error.to_string())?;
-            let project = if node.id == mission.node_id && !mission.project_id.trim().is_empty() {
+            let project = if target.is_some() {
+                unique_match(board.projects.iter().filter(|project| {
+                    project.workspace_id == workspace.id
+                        && same_project(&project.path, &workspace.project_path)
+                }))
+                .ok_or("目标项目与工作区路径不一致或不唯一，请检查该节点的任务看板")?
+            } else if node.id == mission.node_id && !mission.project_id.trim().is_empty() {
                 board
                     .projects
                     .iter()
@@ -1132,7 +1146,7 @@ impl FleetRuntime {
                 let project = board
                     .projects
                     .iter()
-                    .find(|project| project.path == workspace.project_path)
+                    .find(|project| same_project(&project.path, &workspace.project_path))
                     .or_else(|| (board.projects.len() == 1).then(|| &board.projects[0]))
                     .ok_or("No unambiguous task-board project matches the target workspace")?;
                 if node.id == mission.node_id {
@@ -1140,6 +1154,20 @@ impl FleetRuntime {
                 }
                 project
             };
+
+            if target.is_some() {
+                if let Some(remote) = collaboration::existing_assignment(task, &board, &project.id)?
+                {
+                    task.termexo_task_id = Some(remote.id.clone());
+                    task.termexo_terminal_id.clone_from(&remote.terminal_id);
+                    self.reserve_task(task, mission, slot, TaskStatus::Queued)?;
+                    if remote.stage != "todo" || remote.execution_state != "idle" {
+                        // Already started elsewhere. Let the next poll reconcile the outcome.
+                        return Ok(());
+                    }
+                    return self.execute_reserved(&client, task, &remote.id).await;
+                }
+            }
 
             let mcp_profile_ids = self.task_mcp_profile(mission, task, node).await?;
             if task.role == TaskRole::Planner
@@ -1191,8 +1219,17 @@ impl FleetRuntime {
         };
 
         self.reserve_task(task, mission, slot, TaskStatus::Queued)?;
+        self.execute_reserved(&client, task, &remote_id).await
+    }
+
+    async fn execute_reserved(
+        &self,
+        client: &TermexoMcpClient,
+        task: &mut MissionTask,
+        remote_id: &str,
+    ) -> Result<(), String> {
         let started = client
-            .task_execute(&remote_id)
+            .task_execute(remote_id)
             .await
             .map_err(|error| error.to_string())?;
         task.termexo_terminal_id = started.terminal_id;
@@ -1288,7 +1325,9 @@ impl FleetRuntime {
         terminal_id: &str,
         message: &str,
         submit: bool,
+        expected_approval: Option<&str>,
     ) -> Result<(), String> {
+        let _input = self.terminal_inputs.acquire(node_id, terminal_id).await?;
         let node = self
             .db
             .list_nodes()?
@@ -1296,6 +1335,29 @@ impl FleetRuntime {
             .find(|n| n.id == node_id)
             .ok_or_else(|| format!("Node not found: {node_id}"))?;
         let client = self.client_for_node(&node).await?;
+        // An inbox item or a drawer can lag behind a remote terminal. Never send
+        // a generic reply into a new prompt, or a decision into the next one.
+        let terminal = client
+            .terminal_list(None)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|terminal| terminal.id == terminal_id && terminal.live)
+            .ok_or("该终端已关闭，请同步节点后再试")?;
+        if (terminal.status == "WAITING_APPROVAL") != expected_approval.is_some() {
+            return Err("终端审批状态已变化，请刷新并核对最新提示".into());
+        }
+        if let Some(expected) = expected_approval {
+            let current = client
+                .terminal_read(terminal_id, Some(12_000))
+                .await
+                .map_err(|e| e.to_string())?;
+            if expected.trim().is_empty() || current.data != expected {
+                return Err("审批内容已变化，未发送回复。请刷新后重新核对".into());
+            }
+        } else if submit && AgentType::parse(&terminal.agent_type).is_some() {
+            return terminal::send_prompt(&client, &terminal, message).await;
+        }
         client
             .terminal_write(terminal_id, message, submit)
             .await
@@ -1327,8 +1389,12 @@ impl FleetRuntime {
         let token = match cached {
             Some(token) => token,
             None => {
-                let loaded = load_secret(&node_token_key(&node.id))?
-                    .ok_or_else(|| format!("Missing MCP access token for node {}", node.name))?;
+                let loaded = load_secret(&node_token_key(&node.id))?.ok_or_else(|| {
+                    format!(
+                        "未找到「{}」的 MCP Access Token，请编辑节点并重新填写",
+                        node.name
+                    )
+                })?;
                 self.token_cache
                     .write()
                     .await
@@ -1344,10 +1410,50 @@ impl FleetRuntime {
         &self,
         node_id: &str,
         settings: &TermexoSettingsSnapshot,
+        previous: Option<&TermexoSettingsSnapshot>,
     ) -> Result<(), String> {
-        let existing = self.db.list_slots()?;
-        let mut by_id: HashMap<String, AccountModelSlot> =
-            existing.into_iter().map(|s| (s.id.clone(), s)).collect();
+        let prefix = format!("{node_id}:");
+        let mut by_id: HashMap<String, AccountModelSlot> = self
+            .db
+            .list_slots()?
+            .into_iter()
+            .filter(|slot| slot.node_id == node_id && slot.id.starts_with(&prefix))
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        let mut update = |mut slot: AccountModelSlot| -> Result<(), String> {
+            if let Some(old) = by_id.remove(&slot.id) {
+                // Settings own the model and identity. Keep user tuning and live reservations.
+                slot.supported_tiers.clone_from(&old.supported_tiers);
+                slot.cost_tier = old.cost_tier;
+                slot.quality_tier = old.quality_tier;
+                slot.max_concurrency = old.max_concurrency;
+                slot.priority = old.priority;
+                slot.active_count = old.active_count;
+                let had_credentials = previous.is_some_and(|snapshot| {
+                    snapshot.account_profiles.iter().any(|profile| {
+                        Some(&profile.id) == slot.account_profile_id.as_ref()
+                            && profile.authenticated
+                    }) || snapshot.model_profiles.iter().any(|profile| {
+                        Some(&profile.id) == slot.model_profile_id.as_ref()
+                            && profile.has_credential
+                    })
+                });
+                // A removed profile is disabled only while absent. A provider
+                // failure still applies while the original credentials remain.
+                let cooling = old.health == SlotHealth::RateLimited
+                    && old.cooldown_until_ms.is_none_or(|end| end > now_ms());
+                if slot.health == SlotHealth::Healthy
+                    && (cooling || old.health == SlotHealth::AuthExpired && had_credentials)
+                {
+                    slot.health = old.health.clone();
+                    slot.cooldown_until_ms = old.cooldown_until_ms;
+                }
+                if old == slot {
+                    return Ok(());
+                }
+            }
+            self.db.save_slot(&slot)
+        };
 
         for model_profile in &settings.model_profiles {
             for (agent_type, enabled, model_name) in [
@@ -1384,18 +1490,18 @@ impl FleetRuntime {
                         agent_type.as_str(),
                         model_profile.id
                     );
-                    if by_id.contains_key(&slot_id) {
-                        continue;
-                    }
-                    let model = if model_name.trim().is_empty() {
-                        agent_type.as_str().to_owned()
-                    } else {
-                        model_name.clone()
-                    };
+                    // Empty means "use the CLI default". Sending the agent name
+                    // as a model would override the user's configured selection.
+                    let model = model_name.trim().to_owned();
                     let (tiers, cost, quality) = infer_default_slot_profile(&model);
+                    let display = if model.is_empty() {
+                        "默认模型"
+                    } else {
+                        model.as_str()
+                    };
                     let label = match account {
-                        Some(acc) => format!("{} · {} ({})", model_profile.name, acc.name, model),
-                        None => format!("{} ({})", model_profile.name, model),
+                        Some(acc) => format!("{} · {} ({})", model_profile.name, acc.name, display),
+                        None => format!("{} ({})", model_profile.name, display),
                     };
                     let slot = AccountModelSlot {
                         id: slot_id.clone(),
@@ -1420,8 +1526,7 @@ impl FleetRuntime {
                         },
                         cooldown_until_ms: None,
                     };
-                    self.db.save_slot(&slot)?;
-                    by_id.insert(slot_id, slot);
+                    update(slot)?;
                 }
             }
         }
@@ -1434,9 +1539,6 @@ impl FleetRuntime {
                 continue;
             }
             let slot_id = format!("{node_id}:{}:{}", agent_type.as_str(), account.id);
-            if by_id.contains_key(&slot_id) {
-                continue;
-            }
             let slot = AccountModelSlot {
                 id: slot_id.clone(),
                 node_id: node_id.to_owned(),
@@ -1459,8 +1561,18 @@ impl FleetRuntime {
                 },
                 cooldown_until_ms: None,
             };
-            self.db.save_slot(&slot)?;
-            by_id.insert(slot_id, slot);
+            update(slot)?;
+        }
+
+        // A removed profile must not receive new work. Active tasks still need
+        // their slot to release the reservation when Termexo reports completion.
+        for mut stale in by_id.into_values() {
+            if stale.active_count == 0 {
+                self.db.delete_slot(node_id, &stale.id)?;
+            } else if stale.health != SlotHealth::Disabled {
+                stale.health = SlotHealth::Disabled;
+                self.db.save_slot(&stale)?;
+            }
         }
 
         Ok(())
@@ -1470,15 +1582,9 @@ impl FleetRuntime {
         &self,
         node: &FleetNode,
         client: &TermexoMcpClient,
-        workspaces: &[TermexoWorkspaceSummary],
         terminals: &[TermexoTerminalSummary],
+        mut observations: HashMap<String, sync::ObservedTask>,
     ) -> Result<(), String> {
-        let missions: HashMap<_, _> = self
-            .db
-            .list_missions()?
-            .into_iter()
-            .map(|mission| (mission.id.clone(), mission))
-            .collect();
         let mut tasks = self.db.list_tasks()?;
         let planned: HashSet<_> = tasks
             .iter()
@@ -1486,7 +1592,6 @@ impl FleetRuntime {
             .collect();
         let now = now_ms();
         let mut attention = Vec::new();
-        let mut boards = HashMap::new();
 
         for terminal in terminals {
             let kind = match terminal.status.as_str() {
@@ -1500,13 +1605,20 @@ impl FleetRuntime {
                 node_name: node.name.clone(),
                 workspace_id: Some(terminal.workspace_id.clone()),
                 terminal_id: Some(terminal.id.clone()),
-                mission_task_id: tasks.iter().find(|task| {
-                    task.status.is_active()
-                        && task.assigned_node_id.as_deref() == Some(&node.id)
-                        && task.termexo_terminal_id.as_deref() == Some(&terminal.id)
-                }).map(|task| task.id.clone()),
+                mission_task_id: tasks
+                    .iter()
+                    .find(|task| {
+                        task.status.is_active()
+                            && task.assigned_node_id.as_deref() == Some(&node.id)
+                            && task.termexo_terminal_id.as_deref() == Some(&terminal.id)
+                    })
+                    .map(|task| task.id.clone()),
                 title: terminal.name.clone(),
-                detail: format!("{} ({})", terminal.agent_type, terminal.model),
+                detail: if terminal.model.trim().is_empty() {
+                    terminal.agent_type.clone()
+                } else {
+                    format!("{} · {}", terminal.agent_type, terminal.model)
+                },
                 kind,
                 detected_at_ms: now,
             });
@@ -1516,14 +1628,14 @@ impl FleetRuntime {
             if task.assigned_node_id.as_deref() != Some(&node.id) || !task.status.is_active() {
                 continue;
             }
-            let Some(mission) = missions.get(&task.mission_id) else {
+            let Some(observation) = observations.remove(&task.id) else {
                 continue;
             };
-            let remote = if let Some(id) = &task.termexo_task_id {
-                find_remote_task(client, task, mission, workspaces, &mut boards, id).await
-            } else {
-                None
-            };
+            if !observation.current(task) {
+                continue;
+            }
+            let remote = observation.remote;
+            let mut output = observation.output;
             if task.execution_mode == ExecutionMode::Task && remote.is_none() {
                 continue;
             }
@@ -1550,7 +1662,14 @@ impl FleetRuntime {
                 task.last_error = remote
                     .last_error
                     .clone()
-                    .or_else(|| task.provider_failure.clone());
+                    .or_else(|| task.provider_failure.clone())
+                    .or_else(|| {
+                        (task.status == TaskStatus::Pending).then(|| {
+                            task.last_error
+                                .clone()
+                                .unwrap_or_else(|| "任务已创建，尚未启动，请重试此项".into())
+                        })
+                    });
                 if task.status == TaskStatus::Completed {
                     task.result_summary.clone_from(&remote.output_tail);
                 }
@@ -1564,16 +1683,16 @@ impl FleetRuntime {
                 .as_ref()
                 .and_then(|item| item.last_terminal_status.as_deref())
                 .or_else(|| session.map(|terminal| terminal.status.as_str()));
-            let output = if let Some(id) = &task.termexo_terminal_id {
-                client.terminal_read(id, Some(16_000)).await.ok()
-            } else {
-                None
-            };
-
             if task.execution_mode == ExecutionMode::Terminal {
                 let Some(terminal) = session else {
                     continue;
                 };
+                if let Some(snapshot) = &mut output {
+                    let turn = terminal::current_turn(&snapshot.data, &task.id);
+                    if turn.len() < snapshot.data.len() {
+                        snapshot.data = turn.to_owned();
+                    }
+                }
                 let status_changed =
                     task.terminal_initial_status.as_deref() != Some(terminal.status.as_str());
                 let new_output = output
@@ -1583,15 +1702,35 @@ impl FleetRuntime {
                             .map(|start| output.sequence > start)
                     })
                     .unwrap_or(false);
-                if !task.terminal_stop_requested
-                    && !status_changed
-                    && !new_output
-                    && matches!(
-                        terminal.status.as_str(),
-                        "IDLE" | "COMPLETED" | "WAITING_INPUT"
-                    )
-                {
-                    continue;
+                if !task.terminal_stop_requested {
+                    if !status_changed
+                        && !new_output
+                        && matches!(
+                            terminal.status.as_str(),
+                            "IDLE" | "COMPLETED" | "WAITING_INPUT"
+                        )
+                    {
+                        continue;
+                    }
+                    // A prompt echo advances the sequence before the remote
+                    // status catches up. In particular a previous COMPLETED is
+                    // not a completion event for this turn.
+                    if terminal.status == "COMPLETED" {
+                        let screen = output.as_ref().map(|s| s.data.as_str()).unwrap_or_default();
+                        let codex = task.assigned_agent_type == Some(AgentType::Codex);
+                        let working = screen
+                            .lines()
+                            .rev()
+                            .take(12)
+                            .any(|line| line.contains("esc to interrupt"));
+                        if (codex && working)
+                            || (!status_changed
+                                && (now - task.updated_at_ms < 1_200
+                                    || (codex && terminal::codex_answer(screen).is_none())))
+                        {
+                            continue;
+                        }
+                    }
                 }
                 if status_changed {
                     task.terminal_initial_status = None;
@@ -1698,6 +1837,35 @@ impl FleetRuntime {
                 }
             }
 
+            // A board can still need a reply after an interrupted command even
+            // when the terminal has already returned to its idle prompt.
+            if matches!(
+                task.status,
+                TaskStatus::WaitingInput | TaskStatus::WaitingApproval
+            ) && !task.terminal_stop_requested
+                && session.is_some_and(|terminal| terminal.live)
+                && !attention
+                    .iter()
+                    .any(|item| item.terminal_id == task.termexo_terminal_id)
+            {
+                attention.push(AttentionItem {
+                    id: format!("att-task-{}", task.id),
+                    node_id: node.id.clone(),
+                    node_name: node.name.clone(),
+                    workspace_id: task.assigned_workspace_id.clone(),
+                    terminal_id: task.termexo_terminal_id.clone(),
+                    mission_task_id: Some(task.id.clone()),
+                    title: task.title.clone(),
+                    kind: if task.status == TaskStatus::WaitingApproval {
+                        AttentionKind::WaitingApproval
+                    } else {
+                        AttentionKind::WaitingInput
+                    },
+                    detail: "任务尚未结束，请查看最近输出并回复，或停止此项。".into(),
+                    detected_at_ms: now,
+                });
+            }
+
             if task.status == TaskStatus::Completed
                 && task.role == TaskRole::Planner
                 && !planned.contains(&task.id)
@@ -1710,11 +1878,13 @@ impl FleetRuntime {
                 TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
             );
             if finished {
-                if task.result_summary.is_none() {
-                    task.result_summary = output
-                        .as_ref()
-                        .map(|output| terminal_tail(&output.data, 25));
-                }
+                let screen = output.as_ref().map(|output| output.data.as_str());
+                task.result_summary = task_summary(
+                    task.assigned_agent_type.as_ref(),
+                    task.result_summary.as_deref(),
+                    screen,
+                    &task.parent_token,
+                );
                 if task.status == TaskStatus::Completed {
                     if let Some(worktree) = task.worktree_path.as_deref() {
                         task.diff_stat = collect_worktree_diff_stat(Path::new(worktree));
@@ -2221,7 +2391,7 @@ impl FleetRuntime {
             .termexo_terminal_id
             .as_deref()
             .ok_or("Sub-agent has no live terminal yet")?;
-        self.reply_terminal(node_id, terminal_id, message, true)
+        self.reply_terminal(node_id, terminal_id, message, true, None)
             .await?;
         Ok(json!({ "subagentId": subagent_id, "sent": true }))
     }
@@ -2437,10 +2607,7 @@ fn terminal_matches_slot(
 ) -> bool {
     terminal.live
         && terminal.workspace_id == workspace_id
-        && matches!(
-            terminal.status.as_str(),
-            "IDLE" | "COMPLETED" | "WAITING_INPUT"
-        )
+        && matches!(terminal.status.as_str(), "IDLE" | "COMPLETED")
         && terminal
             .agent_type
             .eq_ignore_ascii_case(slot.agent_type.as_str())
@@ -2497,6 +2664,37 @@ async fn find_remote_task(
         }
     }
     None
+}
+
+fn task_summary(
+    agent: Option<&AgentType>,
+    board_tail: Option<&str>,
+    screen: Option<&str>,
+    parent_token: &str,
+) -> Option<String> {
+    // The board tail can be an incremental terminal redraw. Prefer a complete
+    // Codex answer only when the screen has an identifiable response boundary.
+    let answer = if agent == Some(&AgentType::Codex) {
+        screen.and_then(terminal::codex_answer)
+    } else {
+        None
+    };
+    let text = answer
+        .or_else(|| {
+            board_tail
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| screen.map(|text| terminal_tail(text, 25)))?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(if parent_token.is_empty() {
+        text
+    } else {
+        text.replace(parent_token, "[已隐藏]")
+    })
 }
 
 fn terminal_tail(text: &str, lines: usize) -> String {
@@ -2961,6 +3159,7 @@ mod tests {
                 project_id: String::new(),
                 routing_mode: RoutingMode::Quality,
                 workflow_template: WorkflowTemplate::PlannerDag,
+                collaboration_targets: vec![],
                 required_node_tags: vec![],
                 execution_mode: ExecutionMode::Task,
                 preferred_terminal_id: None,
@@ -3558,6 +3757,7 @@ mod tests {
                 project_id: String::new(),
                 routing_mode: RoutingMode::Balanced,
                 workflow_template: WorkflowTemplate::PlannerDag,
+                collaboration_targets: vec![],
                 required_node_tags: vec![],
                 execution_mode: ExecutionMode::Task,
                 preferred_terminal_id: None,

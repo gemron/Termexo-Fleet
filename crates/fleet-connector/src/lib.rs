@@ -11,17 +11,40 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+const READ_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub struct NodeResources {
+    pub workspaces: Vec<TermexoWorkspaceSummary>,
+    pub terminals: Vec<TermexoTerminalSummary>,
+    pub settings: Option<TermexoSettingsSnapshot>,
+    pub warning: Option<String>,
+}
+
+fn access_problem(scope: &str, error: &ConnectorError) -> String {
+    if error.to_string().to_ascii_lowercase().contains("disabled") {
+        let hint = match scope {
+            "设置" => "读取账号和模型需要「设置」权限，该权限也允许修改配置。仅为可信连接开启。",
+            "任务" => "下发任务需要「任务」权限。",
+            _ => "查看和接管终端需要「终端」权限。",
+        };
+        format!("Termexo「AI 操控 (MCP)」未开放{scope}。{hint}保存后重新同步。")
+    } else {
+        format!("读取{scope}失败，请检查节点后重新同步。{error}")
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ConnectorError {
-    #[error("HTTP request failed: {0}")]
+    #[error("与 Termexo 通信失败，请检查地址、网络及 MCP 服务后重新同步")]
     Http(#[from] reqwest::Error),
     #[error("MCP JSON-RPC error ({code}): {message}")]
     Rpc { code: i64, message: String },
-    #[error("MCP tool call failed: {0}")]
+    #[error("{0}")]
     ToolError(String),
     #[error("Unexpected MCP payload: {0}")]
     InvalidPayload(String),
+    #[error("读取节点超时，请检查网络和 Termexo 服务")]
+    ReadTimeout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +140,8 @@ pub struct TermexoTaskRecord {
     pub workspace_id: String,
     pub project_id: String,
     pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
     pub stage: String,
     pub execution_state: String,
     #[serde(default)]
@@ -187,6 +212,7 @@ impl TermexoMcpClient {
         allow_insecure_tls: bool,
     ) -> Result<Self, ConnectorError> {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(70))
             .danger_accept_invalid_certs(allow_insecure_tls)
             .build()?;
@@ -200,45 +226,58 @@ impl TermexoMcpClient {
         })
     }
 
-    /// Probes reachability, round-trip latency, capabilities, and workspace/terminal counts.
+    pub async fn resources(&self) -> Result<NodeResources, ConnectorError> {
+        let workspaces = self.workspace_list().await?;
+        let (terminals, settings) = tokio::join!(self.terminal_list(None), self.settings_get());
+        let warning = settings
+            .as_ref()
+            .err()
+            .map(|e| access_problem("设置", e))
+            .or_else(|| terminals.as_ref().err().map(|e| access_problem("终端", e)));
+        Ok(NodeResources {
+            workspaces,
+            terminals: terminals.unwrap_or_default(),
+            settings: settings.ok(),
+            warning,
+        })
+    }
+
+    /// The schema alone cannot tell us whether this token may read settings.
     pub async fn probe(&self) -> NodeProbeResult {
         let started = tokio::time::Instant::now();
-        if let Err(err) = self.initialize().await {
-            return NodeProbeResult {
-                reachable: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                workspace_count: 0,
-                terminal_count: 0,
-                supports_account_routing: false,
-                supports_mcp_profiles: false,
-                error: Some(err.to_string()),
-            };
-        }
-        self.discover_capabilities().await;
-        let caps = self.capabilities.read().await.clone();
-        let workspaces = match self.workspace_list().await {
-            Ok(ws) => ws,
+        let mut resources = match self.resources().await {
+            Ok(resources) => resources,
             Err(err) => {
                 return NodeProbeResult {
                     reachable: false,
                     latency_ms: started.elapsed().as_millis() as u64,
                     workspace_count: 0,
                     terminal_count: 0,
-                    supports_account_routing: caps.task_create_supports_account,
-                    supports_mcp_profiles: caps.task_create_supports_mcp_profiles,
+                    supports_account_routing: false,
+                    supports_mcp_profiles: false,
                     error: Some(err.to_string()),
                 };
             }
         };
-        let terminals = self.terminal_list(None).await.unwrap_or_default();
+        self.discover_capabilities().await;
+        let caps = self.capabilities.read().await.clone();
+        let mut can_route = resources.settings.is_some();
+        if let Some(workspace) = resources.workspaces.first() {
+            if let Err(error) = self.task_list(&workspace.id).await {
+                resources
+                    .warning
+                    .get_or_insert_with(|| access_problem("任务", &error));
+                can_route = false;
+            }
+        }
         NodeProbeResult {
             reachable: true,
             latency_ms: started.elapsed().as_millis() as u64,
-            workspace_count: workspaces.len(),
-            terminal_count: terminals.len(),
-            supports_account_routing: caps.task_create_supports_account,
-            supports_mcp_profiles: caps.task_create_supports_mcp_profiles,
-            error: None,
+            workspace_count: resources.workspaces.len(),
+            terminal_count: resources.terminals.len(),
+            supports_account_routing: can_route && caps.task_create_supports_account,
+            supports_mcp_profiles: can_route && caps.task_create_supports_mcp_profiles,
+            error: resources.warning,
         }
     }
 
@@ -323,8 +362,14 @@ impl TermexoMcpClient {
     }
 
     pub async fn workspace_list(&self) -> Result<Vec<TermexoWorkspaceSummary>, ConnectorError> {
-        let value = self.call_tool("workspace_list", json!({})).await?;
+        let value = self.read_tool("workspace_list", json!({})).await?;
         serde_json::from_value(value).map_err(|e| ConnectorError::InvalidPayload(e.to_string()))
+    }
+
+    async fn read_tool(&self, name: &str, args: Value) -> Result<Value, ConnectorError> {
+        tokio::time::timeout(READ_TIMEOUT, self.call_tool(name, args))
+            .await
+            .map_err(|_| ConnectorError::ReadTimeout)?
     }
 
     pub async fn terminal_list(
@@ -335,7 +380,7 @@ impl TermexoMcpClient {
             Some(id) => json!({ "workspaceId": id }),
             None => json!({}),
         };
-        let value = self.call_tool("terminal_list", args).await?;
+        let value = self.read_tool("terminal_list", args).await?;
         serde_json::from_value(value).map_err(|e| ConnectorError::InvalidPayload(e.to_string()))
     }
 
@@ -348,7 +393,7 @@ impl TermexoMcpClient {
         if let Some(max) = max_chars {
             args["maxChars"] = json!(max);
         }
-        let value = self.call_tool("terminal_read", args).await?;
+        let value = self.read_tool("terminal_read", args).await?;
         serde_json::from_value(value).map_err(|e| ConnectorError::InvalidPayload(e.to_string()))
     }
 
@@ -366,13 +411,16 @@ impl TermexoMcpClient {
     }
 
     pub async fn settings_get(&self) -> Result<TermexoSettingsSnapshot, ConnectorError> {
-        let value = self.call_tool("settings_get", json!({})).await?;
+        let value = self.read_tool("settings_get", json!({})).await?;
         serde_json::from_value(value).map_err(|e| ConnectorError::InvalidPayload(e.to_string()))
     }
 
-    pub async fn task_list(&self, workspace_id: &str) -> Result<TermexoTaskBoardSnapshot, ConnectorError> {
+    pub async fn task_list(
+        &self,
+        workspace_id: &str,
+    ) -> Result<TermexoTaskBoardSnapshot, ConnectorError> {
         let value = self
-            .call_tool("task_list", json!({ "workspaceId": workspace_id }))
+            .read_tool("task_list", json!({ "workspaceId": workspace_id }))
             .await?;
         serde_json::from_value(value).map_err(|e| ConnectorError::InvalidPayload(e.to_string()))
     }
@@ -411,7 +459,9 @@ impl TermexoMcpClient {
         if self.ensure_initialized().await.is_err() {
             return;
         }
-        let Ok(result) = self.rpc("tools/list", json!({})).await else {
+        let Ok(Ok(result)) =
+            tokio::time::timeout(READ_TIMEOUT, self.rpc("tools/list", json!({}))).await
+        else {
             return;
         };
         let Some(tools) = result.get("tools").and_then(Value::as_array) else {
@@ -500,14 +550,21 @@ impl TermexoMcpClient {
             *self.session_id.write().await = Some(session.to_owned());
         }
         let status = response.status();
-        let body = response.text().await?;
         if !status.is_success() {
+            let hint = match status.as_u16() {
+                401 => "授权失败，请重新复制该节点的 MCP Access Token",
+                403 => "访问被拒绝，请检查节点地址、局域网访问设置和端口",
+                404 => "找不到 MCP 服务，请核对端口和地址末尾的 /mcp",
+                429 => "节点请求过多，请稍后再试",
+                503 => "MCP 服务暂不可用，请确认 Termexo 已启动并启用 AI 操控",
+                _ => "连接节点失败，请检查 Termexo 服务和网络",
+            };
             return Err(ConnectorError::ToolError(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                body.trim()
+                "{hint}（HTTP {}）",
+                status.as_u16()
             )));
         }
+        let body = response.text().await?;
         let message = parse_mcp_response_body(&body)?;
         if let Some(error) = message.get("error") {
             let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);

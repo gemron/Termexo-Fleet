@@ -826,9 +826,9 @@
             <div class="pty-line" id="pty-5"><span class="pty-cyan">●</span> <span class="pty-dim">Bash</span> <span class="pty-white">cargo test --workspace -- --nocapture</span></div>
             <div class="pty-line" id="pty-6">  running 24 tests ... <span class="pty-green">test result: ok. 24 passed; 0 failed</span> <span class="pty-dim">(0.84s)</span></div>
             <div class="pty-line" id="pty-7"><span class="pty-cyan">●</span> <span class="pty-dim">Reverse MCP</span> 已同步子 Agent <span class="pty-cyan">fleet/t-sub-audit</span> 边界测试 (+6 cases)</div>
-            <div class="pty-line" id="pty-8"><span class="pty-banner">⚠ 等待人工确认 · 是否立即派发 L4 异构安全审至 Mac Studio (Codex gpt-5.4)? [y/n]</span></div>
-            <div class="pty-line" id="pty-9"><span class="pty-mint">❯</span> <span class="pty-white">y</span> <span class="pty-dim">(via Termexo Quick-Reply Dock)</span></div>
-            <div class="pty-line" id="pty-10"><span class="pty-approved">✓ 已放行 · L4 异构审查已派发至 node-mac (openai/gpt-5.4 ≠ anthropic)</span></div>
+            <div class="pty-line" id="pty-8"><span class="pty-banner">● 测试完成。下一步需要我做什么？</span></div>
+            <div class="pty-line" id="pty-9"><span class="pty-mint">❯</span> <span class="pty-white">继续执行，完成后汇报改动摘要。</span> <span class="pty-dim">(快捷回复)</span></div>
+            <div class="pty-line" id="pty-10"><span class="pty-approved">✓ 收到回复 · L4 异构审查已派发至 node-mac (openai/gpt-5.4 ≠ anthropic)</span></div>
           </div>
 
           <!-- Dynamic Focus Ring -->
@@ -1095,7 +1095,7 @@
       termBtn: { x: 525, y: 690, w: 80, h: 26 },
       termViewport: { x: 740, y: 92, w: 682, h: 684 },
       drawerReply: { x: 738, y: 785, w: 684, h: 98 },
-      approveBtn: { x: 758, y: 804, w: 62, h: 26 },
+      replyBtn: { x: 758, y: 804, w: 62, h: 26 },
       chipL1: { x: 964, y: 132, w: 102, h: 24 },
       chipL3: { x: 1184, y: 132, w: 102, h: 24 },
       chipL4: { x: 1294, y: 132, w: 102, h: 24 },
@@ -1293,7 +1293,7 @@
             }
           }
         } else if (t < 22.2) {
-          // ACT 4: Slide-over Live Terminal Drawer + Live ANSI PTY Stream + Human Approval Click!
+          // ACT 4: Slide-over Live Terminal Drawer + Live ANSI PTY Stream + Quick Reply
           const openBlend = easeOutExpo(norm(t, 17.5, 17.95));
           const settle = easeInOutCubic(norm(t, 17.5, 18.5));
           tx = lerp(-84, -108, settle);
@@ -1335,9 +1335,9 @@
             ripple.style.transform = `scale(${lerp(0.3, 1.5, rp)})`;
           }
 
-          // Human-in-the-loop: cursor glides to "同意 (y)" quick-reply chip & clicks at t=20.28s!
-          if (t >= 19.55 && t < 21.6 && COORDS.approveBtn) {
-            const ap = centerOf(COORDS.approveBtn);
+          // Highlight the same quick reply shown by the terminal drawer.
+          if (t >= 19.55 && t < 21.6 && COORDS.replyBtn) {
+            const ap = centerOf(COORDS.replyBtn);
             const cMove = easeOutCubic(norm(t, 19.65, 20.22));
             cursor.style.opacity = norm(t, 19.55, 19.75) * (1 - norm(t, 21.1, 21.55));
             cursor.style.left = `${lerp(ap.x + 210, ap.x, cMove)}px`;

@@ -125,6 +125,7 @@ pub enum WorkflowTemplate {
     Direct,
     ImplementVerifyReview,
     PlannerDag,
+    MultiNode,
 }
 
 impl Default for WorkflowTemplate {
@@ -170,7 +171,7 @@ pub enum SlotHealth {
     Disabled,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountModelSlot {
     pub id: String,
@@ -248,6 +249,17 @@ impl TaskStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CollaborationTarget {
+    pub node_id: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub project_path: String,
+    #[serde(default)]
+    pub instruction: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Mission {
     pub id: String,
     pub title: String,
@@ -259,6 +271,8 @@ pub struct Mission {
     pub routing_mode: RoutingMode,
     #[serde(default)]
     pub workflow_template: WorkflowTemplate,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collaboration_targets: Vec<CollaborationTarget>,
     #[serde(default)]
     pub required_node_tags: Vec<String>,
     pub guardrails: GuardrailPolicy,

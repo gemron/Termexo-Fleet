@@ -149,6 +149,6 @@
     --border-strong: color-mix(in oklab, var(--color-base-content) 17%, transparent);
     --text: var(--color-base-content);
     --text-secondary: color-mix(in srgb, var(--text) 78%, transparent);
-    --text-muted: color-mix(in srgb, var(--text) 64%, transparent);
+    --text-muted: color-mix(in srgb, var(--text) 70%, transparent);
   }
 }

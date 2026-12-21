@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gemron/Termexo-Fleet/releases"><img alt="Version 0.1.2" src="https://img.shields.io/badge/version-0.1.2-3ec691"></a>
+  <a href="https://github.com/gemron/Termexo-Fleet/releases"><img alt="Version 0.1.3" src="https://img.shields.io/badge/version-0.1.3-3ec691"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-Workspace-DEA584?logo=rust&logoColor=black">
@@ -71,7 +71,7 @@ Termexo Fleet scores every incoming task (or respects an explicit override) acro
 | **`L4` Cross-Review** | Security audits, merge gates, critical diff verification | **Automatically excludes the upstream author's model family** (e.g., Claude author → Codex reviewer) | `8 u` |
 
 - **Self-Healing Failover**: Terminal output is continuously classified for `429 RateLimited`, `402/422 ApiError`, `AuthExpired`, and `WaitingApproval`. Failing slots enter a 5-minute cooldown while tasks automatically re-route to healthy slots and escalate difficulty (`L1 → L2 → L3`) on retry.
-- **Live Route Forecast**: As you type in the Mission Composer, Fleet previews the exact tier, Termexo node, account, and model that will handle the task before you hit `Ctrl+Enter`.
+- **Live route forecast** shows the expected tier, node, workspace and model while you type. Expand the preview to inspect the account. Fleet rechecks availability at dispatch.
 
 ---
 
@@ -134,17 +134,23 @@ Termexo-Fleet/
 
 ## Interface Tour
 
-| Live Terminal Drawer (Inspect & Reply Directly) | Sub-Agent Swarm Tree & Guardrail Gauges |
+The screenshots use preview data. Press `N` to resume a draft, `/` to search the current page, `Ctrl+K` to find a workspace by path and `?` for keyboard help. Use `Ctrl+F` inside the terminal drawer to find text, then `Enter` or `Shift+Enter` to move between matches.
+
+| Connect a node | Assign work across machines |
+| :---: | :---: |
+| ![Connection setup](./docs/preview/screenshots/09-connect.png) | ![Multi-node assignments](./docs/preview/screenshots/10-multi-node.png) |
+
+| Terminal search and replies | Agent tree and execution limits |
 | :---: | :---: |
 | ![Live Terminal Drawer](./docs/preview/screenshots/02-terminal-drawer.png) | ![Swarm Tree](./docs/preview/screenshots/03-swarm-tree.png) |
 
-| `L1–L4` Routing Ladder & Interactive Simulator | Multi-Machine Hub-and-Spoke Topology |
+| Route simulation and accounts | Nodes and workspaces |
 | :---: | :---: |
-| ![Routing Ladder](./docs/preview/screenshots/04-routing-ladder.png) | ![Fleet Topology](./docs/preview/screenshots/05-fleet-topology.png) |
+| ![Routing Ladder](./docs/preview/screenshots/04-routing-ladder.png) | ![Nodes and workspaces](./docs/preview/screenshots/05-fleet-topology.png) |
 
-| Execution Ledger & Multi-Channel Alerts | Global Command Palette (`Ctrl+K`) |
+| Run history and metrics | Global Command Palette (`Ctrl+K`) |
 | :---: | :---: |
-| ![Analytics & Alerts](./docs/preview/screenshots/06-analytics-notify.png) | ![Command Palette](./docs/preview/screenshots/07-command-palette.png) |
+| ![Run statistics](./docs/preview/screenshots/06-analytics-notify.png) | ![Command Palette](./docs/preview/screenshots/07-command-palette.png) |
 
 ---
 
@@ -200,8 +206,20 @@ npm run tauri:build
 
 ### Connect Your First Termexo Node (3 Steps)
 1. In **Termexo**, open **Settings → AI Control (MCP)**, enable the local server, and copy its Access Token.
-2. In **Termexo Fleet**, click **+ 连接 Termexo**, choose a preset (`Local` / `LAN` / `Tailscale`), click **测试连通性** to verify latency & capabilities, and save.
-3. *(Optional)* Click **复制** on the sidebar **反向 MCP 引擎** card and paste the JSON into Termexo **Settings → MCP Profile** to unlock autonomous Planner DAGs and sub-agent spawning.
+2. In **Termexo Fleet**, click **+ 连接 Termexo**, choose Local, LAN, or Tailscale, and enter the address and token or paste a Termexo MCP configuration. Click **测试连接**, check the workspaces and permissions, then click **保存并连接**.
+3. *(Optional)* Open **MCP 接入** in the sidebar, select the local or remote option, and choose **复制 JSON**. Paste the result into Termexo **Settings → MCP Profile**. Keep the copied configuration private because it includes the full token.
+
+---
+
+### Run a mission on multiple machines
+
+1. Open a project and verify the agent on each Termexo node. Use an address reachable from the controller. A loopback address connects to the controller itself unless you have configured port forwarding.
+2. Select **多机协作** in **任务工作台**. Enter a shared goal and select the machines. Check each project path. Fleet suggests a workspace when its name matches uniquely. Choose the workspace yourself for other names or duplicate matches.
+3. Each node receives the shared goal and its own instructions. Leave the instructions blank to run the same check everywhere. **Fleet does not synchronize files or merge changes.** Check that the revisions match before comparing test results.
+4. Open **查看审批** to review a command on its original terminal. When a disconnected node returns, use **同步节点** and **重试此项** to resume just its assignment.
+5. Click **复制汇总** to copy the results or **复用分工** to prepare another run. Reusing a mission only fills in the draft.
+
+See the [multi-node test procedure in Chinese](./docs/multi-node-check.md).
 
 ---
 

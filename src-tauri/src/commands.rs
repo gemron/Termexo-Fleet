@@ -142,10 +142,17 @@ pub async fn reply_node_terminal(
     terminal_id: String,
     message: String,
     submit: bool,
+    expected_approval: Option<String>,
     runtime: State<'_, Arc<FleetRuntime>>,
 ) -> Result<(), String> {
     runtime
-        .reply_terminal(&node_id, &terminal_id, &message, submit)
+        .reply_terminal(
+            &node_id,
+            &terminal_id,
+            &message,
+            submit,
+            expected_approval.as_deref(),
+        )
         .await
 }
 

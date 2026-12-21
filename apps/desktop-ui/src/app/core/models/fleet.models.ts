@@ -3,7 +3,7 @@ export type NodeStatus = 'online' | 'degraded' | 'offline';
 export type AgentType = 'claude' | 'codex' | 'opencode' | 'pi' | 'grok' | 'antigravity';
 export type DifficultyTier = 'L1' | 'L2' | 'L3' | 'L4';
 export type RoutingMode = 'cost' | 'balanced' | 'quality';
-export type WorkflowTemplate = 'direct' | 'implement_verify_review' | 'planner_dag';
+export type WorkflowTemplate = 'direct' | 'implement_verify_review' | 'planner_dag' | 'multi_node';
 export type TaskRole = 'planner' | 'worker' | 'reviewer' | 'shell';
 export type ExecutionMode = 'task' | 'terminal';
 export type SlotHealth = 'healthy' | 'rate_limited' | 'auth_expired' | 'disabled';
@@ -184,6 +184,14 @@ export interface GuardrailPolicy {
   isolateWorktreeByDefault: boolean;
 }
 
+export interface CollaborationTarget {
+  nodeId: string;
+  workspaceId: string;
+  workspaceName: string;
+  projectPath: string;
+  instruction: string;
+}
+
 export interface Mission {
   id: string;
   workspaceName?: string | null;
@@ -194,6 +202,7 @@ export interface Mission {
   projectId: string;
   routingMode: RoutingMode;
   workflowTemplate: WorkflowTemplate;
+  collaborationTargets?: CollaborationTarget[];
   requiredNodeTags: string[];
   guardrails: GuardrailPolicy;
   fleetMcpProfileId: string | null;
@@ -220,6 +229,7 @@ export interface MissionTask {
   preferredAgent: AgentType | null;
   excludeModelFamily: string | null;
   assignedNodeId: string | null;
+  assignedWorkspaceId?: string | null;
   assignedSlotId: string | null;
   assignedAgentType: AgentType | null;
   assignedModelName: string | null;
@@ -289,6 +299,7 @@ export interface CreateMissionInput {
   projectId: string;
   routingMode: RoutingMode;
   workflowTemplate: WorkflowTemplate;
+  collaborationTargets?: CollaborationTarget[];
   requiredNodeTags: string[];
   executionMode: ExecutionMode;
   preferredTerminalId: string | null;

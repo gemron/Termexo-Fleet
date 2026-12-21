@@ -142,6 +142,9 @@ import { Component, input } from '@angular/core';
         @case ('chevron-left') {
           <path d="m15 18-6-6 6-6" />
         }
+        @case ('fold-list') { <path d="M4 12h16M8 4l4 4 4-4M8 20l4-4 4 4" /> }
+        @case ('expand-list') { <path d="M4 12h16M8 8l4-4 4 4M8 16l4 4 4-4" /> }
+        @case ('menu') { <path d="M3 6h18M3 12h18M3 18h18" /> }
         @case ('panel-left') {
           <rect x="3" y="4" width="18" height="16" rx="2" />
           <path d="M9 4v16" />

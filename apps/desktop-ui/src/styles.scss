@@ -23,7 +23,7 @@ body {
 }
 
 :focus-visible {
-  outline: 2px solid rgba(62, 198, 145, 0.65);
+  outline: 2px solid var(--accent-bright);
   outline-offset: 2px;
 }
 
@@ -112,24 +112,24 @@ select.select option {
   }
 
   &:disabled {
-    opacity: 0.42;
+    opacity: 0.58;
     cursor: not-allowed;
     pointer-events: none;
   }
 
   &.btn-xs {
-    height: 26px;
-    min-height: 26px;
+    height: 30px;
+    min-height: 30px;
     padding: 0 9px;
-    font-size: 11.5px;
+    font-size: 12px;
     border-radius: 7px;
   }
 
   &.btn-sm {
-    height: 32px;
-    min-height: 32px;
+    height: 34px;
+    min-height: 34px;
     padding: 0 13px;
-    font-size: 12px;
+    font-size: 13px;
     border-radius: 9px;
   }
 }
@@ -140,13 +140,13 @@ select.select option {
   color: #031910;
   font-weight: 600;
   box-shadow:
-    0 6px 20px rgba(46, 184, 138, 0.24),
+    0 2px 8px rgba(46, 184, 138, 0.13),
     inset 0 1px 0 rgba(255, 255, 255, 0.34);
 
   &:hover:not(:disabled) {
     background: linear-gradient(135deg, #52dca6 0%, #32c3a1 100%);
     box-shadow:
-      0 8px 26px rgba(46, 184, 138, 0.36),
+      0 3px 12px rgba(46, 184, 138, 0.2),
       inset 0 1px 0 rgba(255, 255, 255, 0.42);
   }
 }
@@ -227,14 +227,20 @@ select.select option {
   gap: 9px;
   cursor: pointer;
   user-select: none;
+  min-height: 30px;
 
   input[type='checkbox'] {
     position: absolute;
+    z-index: 1;
+    inset: 0;
+    margin: 0;
+    width: 100%;
+    height: 100%;
     opacity: 0;
-    width: 0;
-    height: 0;
-    pointer-events: none;
+    cursor: inherit;
   }
+
+  &:has(input:disabled) { opacity: .6; cursor: not-allowed; }
 
   .switch-track {
     position: relative;
@@ -272,7 +278,8 @@ select.select option {
   }
 
   input[type='checkbox']:focus-visible + .switch-track {
-    box-shadow: 0 0 0 3px rgba(62, 198, 145, 0.28);
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
   }
 
   .switch-label {
@@ -297,6 +304,12 @@ select.select option {
   to {
     transform: rotate(360deg);
   }
+}
+
+@media (pointer: coarse) {
+  .btn.btn-sm, .btn.btn-xs, input.input, select.select { min-height: 40px; }
+  .ui-switch { min-height: 40px; min-width: 40px; }
+  input, select, textarea { touch-action: manipulation; }
 }
 
 @media (prefers-reduced-motion: reduce) {

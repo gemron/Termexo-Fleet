@@ -1,6 +1,6 @@
 {
   "name": "termexo-fleet",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Local-first AI fleet commander for orchestrating Termexo instances",
   "private": true,
   "license": "MIT",
@@ -9,6 +9,7 @@
     "build": "npm --prefix apps/desktop-ui run build",
     "test": "npm --prefix apps/desktop-ui test -- --watch=false",
     "test:npm": "npm --prefix packages/termexo-fleet test",
+    "test:ui": "npm run build && node scripts/check-desktop-ui.mjs",
     "release:sync": "node scripts/release-sync-version.mjs",
     "tauri:dev": "node scripts/run-tauri.mjs dev",
     "tauri:build": "node scripts/run-tauri.mjs build"

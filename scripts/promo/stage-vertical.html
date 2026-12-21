@@ -863,9 +863,9 @@
             <div class="pty-line" id="pty-3"><span class="pty-mint">●</span> Edit scheduler.rs <span class="pty-green">+182</span> <span class="pty-red">-29</span></div>
             <div class="pty-line" id="pty-4"><span class="pty-cyan">●</span> Bash <span class="pty-white">cargo test --workspace</span></div>
             <div class="pty-line" id="pty-5">  <span class="pty-green">✓ 24 passed; 0 failed (0.84s)</span></div>
-            <div class="pty-line" id="pty-6"><span class="pty-banner">⚠ 派发 L4 异构审至 Mac Studio? [y/n]</span></div>
-            <div class="pty-line" id="pty-7"><span class="pty-mint">❯</span> <span class="pty-white">y</span> <span class="pty-dim">(Quick-Reply 快捷放行)</span></div>
-            <div class="pty-line" id="pty-8"><span class="pty-approved">✓ 已放行 → Codex gpt-5.4 独立审计中</span></div>
+            <div class="pty-line" id="pty-6"><span class="pty-banner">● 测试完成。下一步需要我做什么？</span></div>
+            <div class="pty-line" id="pty-7"><span class="pty-mint">❯</span> <span class="pty-white">继续执行，完成后汇报改动摘要。</span></div>
+            <div class="pty-line" id="pty-8"><span class="pty-approved">✓ 收到回复 → Codex gpt-5.4 独立审计中</span></div>
           </div>
 
           <div class="focus-ring" id="focus-ring"></div>
@@ -1054,8 +1054,8 @@
       },
       {
         start: 17.6, end: 22.0,
-        zh: '<em>零黑盒</em> 真实 PTY 终端<br />随时旁观与一键放行',
-        sub: '直连 Claude Code 实时输出 · 快捷审批不卡顿',
+        zh: '<em>零黑盒</em> 真实 PTY 终端<br />随时查看与快捷回复',
+        sub: '查看 Claude Code 输出 · 直接回复终端',
       },
       {
         start: 22.3, end: 27.8,
@@ -1088,7 +1088,7 @@
       termBtn: { x: 525, y: 690, w: 80, h: 26 },
       termViewport: { x: 740, y: 92, w: 682, h: 684 },
       drawerReply: { x: 738, y: 785, w: 684, h: 98 },
-      approveBtn: { x: 758, y: 804, w: 62, h: 26 },
+      replyBtn: { x: 758, y: 804, w: 62, h: 26 },
       chipL1: { x: 964, y: 132, w: 102, h: 24 },
       chipL3: { x: 1184, y: 132, w: 102, h: 24 },
       chipL4: { x: 1294, y: 132, w: 102, h: 24 },
@@ -1372,8 +1372,8 @@
             ripple.style.transform = `scale(${lerp(0.3, 1.5, rp)})`;
           }
 
-          if (t >= 19.55 && t < 21.6 && COORDS.approveBtn) {
-            const ap = centerOf(COORDS.approveBtn);
+          if (t >= 19.55 && t < 21.6 && COORDS.replyBtn) {
+            const ap = centerOf(COORDS.replyBtn);
             const cMove = easeOutCubic(norm(t, 19.65, 20.22));
             cursor.style.opacity = norm(t, 19.55, 19.75) * (1 - norm(t, 21.1, 21.55));
             cursor.style.left = `${lerp(ap.x + 190, ap.x, cMove)}px`;
@@ -1395,14 +1395,14 @@
             applyFocusBox(focusRing, COORDS.drawerReply, 5, '#2dd4bf');
           }
 
-          const approved = t >= 20.34;
+          const replied = t >= 20.34;
           setKpi(
             easeOutCubic(norm(t, 17.7, 18.15)) * (1 - norm(t, 21.85, 22.2)),
-            approved ? '✓ y' : 'PTY',
-            approved ? '#73f7bb' : '#2dd4bf',
-            approved ? '已一键放行 · L4 异构审启动' : '直连真实 Termexo PTY 终端',
-            approved ? '派发至 Mac Studio (Codex gpt-5.4)' : '实时看日志、随时发指令或点同意',
-            approved ? 'rgba(109, 240, 181, 0.52)' : 'rgba(45, 212, 191, 0.44)',
+            replied ? '✓' : 'PTY',
+            replied ? '#73f7bb' : '#2dd4bf',
+            replied ? '已发送回复 · L4 异构审启动' : '直连真实 Termexo PTY 终端',
+            replied ? '派发至 Mac Studio (Codex gpt-5.4)' : '查看实时日志，直接回复终端',
+            replied ? 'rgba(109, 240, 181, 0.52)' : 'rgba(45, 212, 191, 0.44)',
           );
           sheenPos = lerp(-120, 140, norm(t, 17.8, 19.8));
         } else if (t < 28.0) {

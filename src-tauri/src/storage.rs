@@ -90,6 +90,16 @@ impl FleetDatabase {
         Self::write_slot(&conn, slot)
     }
 
+    pub fn delete_slot(&self, node_id: &str, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM account_model_slots WHERE node_id = ?1 AND id = ?2",
+            params![node_id, id],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     fn write_slot(conn: &Connection, slot: &AccountModelSlot) -> Result<(), String> {
         let json = serde_json::to_string(slot).map_err(|e| e.to_string())?;
         conn.execute(

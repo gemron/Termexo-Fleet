@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gemron/Termexo-Fleet/releases"><img alt="Version 0.1.2" src="https://img.shields.io/badge/version-0.1.2-3ec691"></a>
+  <a href="https://github.com/gemron/Termexo-Fleet/releases"><img alt="Version 0.1.3" src="https://img.shields.io/badge/version-0.1.3-3ec691"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-Workspace-DEA584?logo=rust&logoColor=black">
@@ -30,9 +30,9 @@
 
 **将单台或多台 [Termexo](https://github.com/gemron/Termexo) 桌面端编织为统一、零黑盒的 AI 研发舰队。**
 
-在指挥甲板输入一句自然语言需求，**Termexo Fleet** 会自动评估任务难度（`L1–L4`），在已连接的本机与局域网/VPN Termexo 节点间挑选最合适的机器、账号与模型；支持父 Agent 通过反向 MCP 自主拆解并行 DAG 或在独立 Git Worktree 中派生子 Agent；遇到限流或报错自动冷却切号与升档重试，并用本地 SQLite 效能账本量化每一次路由节省的成本——同时**所有执行全程透明落地于 Termexo 真实终端与任务看板**，随时可旁观或一键接管。
+在任务工作台输入目标，**Termexo Fleet** 会评估难度（`L1–L4`），预览可用机器、账号与模型。可以把任务交给一个 Agent，也可以为多台机器分别指定工作区与分工。每项任务都能在 Termexo 的终端和任务看板中跟进。需要人工处理时，从待办收件箱进入对应终端。
 
-[![Termexo Fleet 任务指挥甲板](./docs/preview/screenshots/01-mission-deck.png)](./docs/preview/PREVIEW.md)
+[![Termexo Fleet 任务工作台](./docs/preview/screenshots/01-mission-deck.png)](./docs/preview/PREVIEW.md)
 
 | 零黑盒透明执行 | 难度感知 `L1–L4` 智能路由 | 自主子 Agent 蜂群 + 安全护栏 |
 | --- | --- | --- |
@@ -116,21 +116,25 @@ flowchart LR
 
 ---
 
-## 界面实机截图
+## 桌面界面与常用操作
 
-完整图文预览与细节见 **[docs/preview/PREVIEW.md](./docs/preview/PREVIEW.md)**。
+[使用指南和键盘快捷键](./docs/preview/PREVIEW.md#四桌面使用指南) · 截图使用预览数据。输入框外按 `N` 继续草稿，`/` 搜索当前页，`?` 打开快捷键帮助。在终端按 `Ctrl+F` 查找原文。
 
-| 右侧滑出式实时终端抽屉（支持刷新与直接对话） | 子 Agent 蜂群树与安全护栏仪表盘 |
+| 连接节点与测试权限 | 多机协作与分工 |
 | :---: | :---: |
-| ![实时终端抽屉](./docs/preview/screenshots/02-terminal-drawer.png) | ![子 Agent 蜂群树](./docs/preview/screenshots/03-swarm-tree.png) |
+| ![连接节点](./docs/preview/screenshots/09-connect.png) | ![多机协作](./docs/preview/screenshots/10-multi-node.png) |
 
-| `L1–L4` 难度路由天梯与实时模拟器 | 多机 Termexo 星型舰队拓扑 |
+| 终端查找、刷新与回复 | Agent 协作树与执行上限 |
 | :---: | :---: |
-| ![难度路由天梯](./docs/preview/screenshots/04-routing-ladder.png) | ![多机舰队拓扑](./docs/preview/screenshots/05-fleet-topology.png) |
+| ![实时终端抽屉](./docs/preview/screenshots/02-terminal-drawer.png) | ![Agent 协作树](./docs/preview/screenshots/03-swarm-tree.png) |
 
-| 效能账本与多通道告警通知中心 | 全局命令面板（`Ctrl+K`） |
+| 模型与路由试算 | 节点管理与工作区选择 |
 | :---: | :---: |
-| ![效能账本与通知](./docs/preview/screenshots/06-analytics-notify.png) | ![全局命令面板](./docs/preview/screenshots/07-command-palette.png) |
+| ![模型与路由](./docs/preview/screenshots/04-routing-ladder.png) | ![节点管理](./docs/preview/screenshots/05-fleet-topology.png) |
+
+| 运行统计和执行记录 | 全局命令面板（`Ctrl+K`） |
+| :---: | :---: |
+| ![运行统计](./docs/preview/screenshots/06-analytics-notify.png) | ![全局命令面板](./docs/preview/screenshots/07-command-palette.png) |
 
 ---
 
@@ -184,8 +188,18 @@ npm run tauri:build
 
 ### 三步连接第一台 Termexo
 1. 在 **Termexo** 打开「设置 → AI 操控（MCP）」，开启本地服务并复制 Access Token。
-2. 在 **Termexo Fleet** 点击右上角 **「+ 连接 Termexo」**，选择预设（本机 / 局域网 / Tailscale），点击 **「测试连通性」** 验证延迟与能力后保存。
-3. *（可选）* 点击左侧栏 **「反向 MCP 引擎 → 复制」**，粘贴到 Termexo「设置 → MCP Profile」即可解锁 Planner DAG 与自主子 Agent 派生。
+2. 在 **Termexo Fleet** 点击 **「+ 连接 Termexo」**，选择本机、局域网或 Tailscale，填写地址与 Token，也可以直接粘贴 Termexo 导出的 MCP 配置。点击 **「测试连接」**，核对工作区和权限后点 **「保存并连接」**。
+3. *（可选）* 打开侧栏 **「MCP 接入」**，选择本机或远程节点，点 **「复制 JSON」** 后粘贴到 Termexo「设置 → MCP Profile」。配置中包含完整令牌，请妥善保管。
+
+### 在多台机器上分工
+
+1. 在每台 Termexo 打开项目，确认各自的 Agent 可用。远程连接请使用指挥端能访问的地址。`127.0.0.1` 指向指挥端本机，除非你已设置端口转发。
+2. 在任务工作台选择 **「多机协作」**。填写共同目标，勾选机器并核对每台的工作区路径。同名且唯一的工作区会自动匹配，重名或名称不同时请手动选定。
+3. 每台机器只会收到共同目标和自己的分工。分工留空时，各机执行相同目标。**Fleet 不会同步文件或合并代码**，跨平台验证前请确认各机的提交版本。
+4. 提交后可并排查看进度。遇到审批请点击 **「查看审批」**，核对机器、工作区和命令。离线节点恢复后点击 **「同步节点」**，再 **「重试此项」**，其他机器无需重跑。
+5. 用 **「复制汇总」** 收集分工和结果，或用 **「复用分工」** 创建下一轮草稿。复用不会自动执行。
+
+详见[多机协作实测步骤](./docs/multi-node-check.md)。
 
 ---
 
